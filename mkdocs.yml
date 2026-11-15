@@ -1,8 +1,8 @@
 site_name: hermetic-seal
-site_description: A best efforts sandbox
+site_description: Python API restrictions for testing and semi-trusted code; not a security boundary
 site_url: https://hermetic.readthedocs.io/en/latest/
-repo_url: https://gitlab.com/matthewdeanmartin/hermetic
-repo_name: matthewdeanmartin/tuochat
+repo_url: https://github.com/matthewdeanmartin/hermetic
+repo_name: matthewdeanmartin/hermetic
 
 theme:
   name: readthedocs

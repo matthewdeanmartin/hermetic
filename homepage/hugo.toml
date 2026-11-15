@@ -1,0 +1,8 @@
+baseURL = 'https://matthewdeanmartin.github.io/hermetic/'
+locale = 'en-us'
+title = 'hermetic-seal | Python API guard rails'
+enableRobotsTXT = true
+disableKinds = ['taxonomy', 'term', 'RSS']
+
+[params]
+description = 'Restrict selected Python APIs in tests and semi-trusted code. A noisy guard rail, not a security boundary.'

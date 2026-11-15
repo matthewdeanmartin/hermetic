@@ -20,12 +20,11 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://gitlab.com/matthewdeanmartin/hermetic"
+Homepage = "https://matthewdeanmartin.github.io/hermetic/"
+Repository = "https://github.com/matthewdeanmartin/hermetic"
 Documentation = "https://hermetic.readthedocs.io/en/latest/"
-Changelog = "https://gitlab.com/matthewdeanmartin/hermetic/blob/main/CHANGELOG.md"
-
-homepage = "https://gitlab.com/matthewdeanmartin/hermetic"
-issues = "https://gitlab.com/matthewdeanmartin/hermetic/issues/"
+Changelog = "https://github.com/matthewdeanmartin/hermetic/blob/main/CHANGELOG.md"
+Issues = "https://github.com/matthewdeanmartin/hermetic/issues/"
 
 
 [project.scripts]

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="{{ site.Params.description }}">
+  <meta name="theme-color" content="#f2f1ea">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="{{ site.Title }}">
+  <meta property="og:description" content="{{ site.Params.description }}">
+  <meta property="og:url" content="{{ site.BaseURL }}">
+  <link rel="canonical" href="{{ site.BaseURL }}">
+  <link rel="stylesheet" href="{{ "css/site.css" | relURL }}">
+  <title>{{ site.Title }}</title>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead shell">
+    <a class="logo" href="{{ site.BaseURL }}"><span class="logo-icon" aria-hidden="true">[ ]</span> hermetic<span class="logo-light">-seal</span></a>
+    <nav aria-label="Main navigation">
+      <a href="#use-cases">Use cases</a>
+      <a href="#guards">Guards</a>
+      <a href="https://hermetic.readthedocs.io/en/latest/">Docs</a>
+      <a href="https://github.com/matthewdeanmartin/hermetic">GitHub ↗</a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero shell">
+      <div class="hero-content">
+        <p class="kicker"><span class="signal"></span> PYTHON API RESTRICTIONS</p>
+        <h1>Catch the side effect <span>before it happens.</span></h1>
+        <p class="hero-lede">Limit network, subprocess, filesystem, and other Python APIs while running tests or semi-trusted code. When a guarded API is reached, hermetic fails loudly and shows what was attempted.</p>
+        <div class="hero-actions"><a class="button button-dark" href="https://hermetic.readthedocs.io/en/latest/quickstart/">Get started <span aria-hidden="true">↗</span></a><a class="button button-quiet" href="#example">See the pattern ↓</a></div>
+        <p class="install">Install: <code>pip install hermetic-seal</code> <span>Python 3.11+</span></p>
+      </div>
+      <aside class="scope-card" aria-label="Example restricted APIs">
+        <div class="scope-head"><span class="scope-title">RUN POLICY</span><span class="scope-status"><span class="signal"></span> ACTIVE</span></div>
+        <div class="scope-row"><span><span class="scope-symbol">↗</span> Network</span><strong>BLOCKED</strong></div>
+        <div class="scope-row"><span><span class="scope-symbol">⌘</span> Subprocess</span><strong>BLOCKED</strong></div>
+        <div class="scope-row"><span><span class="scope-symbol">▣</span> Filesystem writes</span><strong>READ ONLY</strong></div>
+        <div class="scope-console"><span>$ hermetic --no-network --no-subprocess --fs-readonly -- python app.py</span><br><em>PolicyViolation: network disabled</em></div>
+        <p class="scope-note">Illustrative configuration. Choose the guards you need.</p>
+      </aside>
+    </section>
+    <div class="disclosure shell"><span class="disclosure-icon">!</span><p><strong>Know the boundary.</strong> hermetic is a Python-level guard rail. Targeted hostile code running in the same interpreter can bypass it. For adversarial code, use isolation outside the Python process.</p><a href="https://hermetic.readthedocs.io/en/latest/threat-model/">Read the threat model ↗</a></div>
+    <section class="section shell" id="use-cases"><div class="section-heading"><p class="label">01 / WHERE IT FITS</p><h2>Useful limits for code you expect to cooperate.</h2></div><div class="use-grid"><article><span class="number">01</span><h3>Unit tests</h3><p>Catch unexpected network calls or subprocess launches before a test quietly becomes an integration test.</p></article><article><span class="number">02</span><h3>Plugins &amp; tools</h3><p>Make accidental API use visible when a plugin or dependency does more than your application needs.</p></article><article><span class="number">03</span><h3>Generated scripts</h3><p>Set clear API limits for code you are reviewing or experimenting with, while treating it as capable of bypassing them.</p></article></div></section>
+    <section class="example-band" id="example"><div class="shell example-grid"><div><p class="label">02 / A SMALLER SURFACE</p><h2>Wrap a function.<br>See the violation.</h2><p>Use a context manager or decorator in Python, or apply guards from the command line before starting a script.</p><a href="https://hermetic.readthedocs.io/en/latest/programmatic-api/">Explore the Python API ↗</a></div><div class="code-card"><div class="code-header"><span>test_fetch.py</span><span>PYTHON</span></div><pre><code><span class="code-keyword">from</span> hermetic <span class="code-keyword">import</span> hermetic_blocker
+
+<span class="code-keyword">with</span> hermetic_blocker(block_network=<span class="code-value">True</span>):
+    fetch_report()
+
+<span class="code-comment"># A guarded network call raises PolicyViolation.</span></code></pre></div></div></section>
+    <section class="section shell" id="guards"><div class="section-heading"><p class="label">03 / CHOOSE YOUR GUARDS</p><h2>Restrict the APIs that matter to this run.</h2></div><div class="guards-grid"><div><span>01</span><strong>Network</strong><p>Block outbound connections or allow selected destinations.</p></div><div><span>02</span><strong>Subprocess</strong><p>Catch attempts to launch another process.</p></div><div><span>03</span><strong>Filesystem</strong><p>Limit writes and optionally constrain reads.</p></div><div><span>04</span><strong>More surfaces</strong><p>Environment, dynamic code, imports, and interpreter mutation.</p></div></div><a class="all-guards" href="https://hermetic.readthedocs.io/en/latest/cli-usage/">See CLI options and guard details ↗</a></section>
+    <section class="cta shell"><div><p class="label">START WITH THE DOCUMENTED LIMITS</p><h2>Set a guard. Watch what code reaches for.</h2><p>Start with one policy and read the threat model before using hermetic in a new setting.</p></div><a class="button button-dark" href="https://hermetic.readthedocs.io/en/latest/">Read the docs ↗</a></section>
+  </main>
+  <footer class="shell"><div><strong>hermetic-seal</strong><p>Python API guard rails for tests and cooperative code.</p></div><nav aria-label="Footer navigation"><a href="https://hermetic.readthedocs.io/en/latest/">Documentation</a><a href="https://hermetic.readthedocs.io/en/latest/threat-model/">Threat model</a><a href="https://github.com/matthewdeanmartin/hermetic">Source</a><a href="https://pypi.org/project/hermetic-seal/">PyPI</a></nav></footer>
+</body>
+</html>

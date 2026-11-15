@@ -1,17 +1,12 @@
 # hermetic
 
-This is lightweight sandboxing for semi-trusted code or for disabling APIs in unit tests. What is semi-trusted code?
-Things like pluggy plugins, LLM generated code. Unit test code is trusted, but as design decision, you may want to
-avoid accidentally creating integration tests.
+hermetic restricts selected Python APIs for unit tests and semi-trusted code, such as plugins or generated scripts.
+It can make accidental network, subprocess, and filesystem use fail loudly.
 
 Run a python tool, or your application with certain APIs disabled, such as network or subprocess.
 
-The previously safe library you depend on was hijacked and will be sending your password files to a remote server.
-Or you installed this and the malicious hackers didn't include evasive code to defeat this fig leaf of a security
-feature and the day is saved.
-
-If Alice and Bob know about your application and specifically are targeting this, this tool won't help. See docs for
-a discussion of how to defeat hermetic-seal.
+This is a guard rail, not a security boundary against targeted hostile code. Code running in the same interpreter
+can bypass the restrictions. See the [threat model](docs/threat-model.md) before relying on it.
 
 ## Usage
 
@@ -73,9 +68,7 @@ There are APIs you don't need but an application or 3rd party library you depend
 The 3rd party library must be unaware of hermetic or monkeypatching. Import order is important, hermetic must run
 early enough to intercept all imports to the banned API. Then use of the banned API is blocked and the whole app stops.
 
-This already works in unit testing where there isn't an adversarial relationship between the developers testing the code
-and writing the code under test, where you block network traffic to guarantee a unit test is pure of network side
-effects.
+In unit tests without an adversarial relationship, blocking network APIs helps catch unexpected network side effects.
 
 ## Is this defeatable?
 
@@ -85,7 +78,7 @@ and so on.
 This is "envelope instead of postcard" level security. This is "lock your door with standard key that can be picked with
 a $5 purchase on Ebay" level security.
 
-Real sandboxing is running your code in a docker container.
+For hostile code, use an isolation boundary outside the Python process. See the [threat model](docs/threat-model.md).
 
 ## Prior Art
 
@@ -141,7 +134,7 @@ $ hermetic --fs-readonly=./sandbox -- python my_script.py
 # or write anywhere.
 ```
 
-**Apply the `block-all` profile to completely lock down a script:**
+**Apply the `block-all` profile to enable the available guards:**
 
 ```bash
 $ hermetic --profile block-all -- my_analyzer.py --input data.csv
@@ -149,6 +142,7 @@ $ hermetic --profile block-all -- my_analyzer.py --input data.csv
 
 ## Project Links
 
+- [Homepage](https://matthewdeanmartin.github.io/hermetic/)
 - [GitHub](https://github.com/matthewdeanmartin/hermetic)
 - [PyPI](https://pypi.org/project/hermetic-seal/)
 - [Documentation](https://hermetic.readthedocs.io/en/latest/)

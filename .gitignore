@@ -207,3 +207,7 @@ marimo/_lsp/
 __marimo__/
 .idea
 /junit.xml
+/homepage/.hugo_build.lock
+/homepage/public/
+/public/
+/.build/
