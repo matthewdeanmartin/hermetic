@@ -27,7 +27,7 @@ larger pile, but none of it is shipped to end users. Highlights:
 | Lint / type | `ruff`, `pylint`, `mypy`, `vermin`, `types-toml`, `types-requests` | Static checks. |
 | Docs | `mkdocs`, `mkdocs-material`, `mkdocs-material-extensions`, `mkdocs-print-site-plugin`, `mkdocstrings[python]`, `mdformat`, `linkcheckmd`, `interrogate`, `pdoc3`, `pydoctest`, `codespell`, `pyenchant`, `strip-docs` | Documentation generation and lint. |
 | Build / release | `hatchling`, `troml-dev-status`, `jiggle_version`, `metametameta`, `gha-update`, `pyclean`, `git2md` | Packaging and metadata management. |
-| Demo / dogfood | `httpie`, `cffi` | Used in examples and exploit tests. |
+| Demo / dogfood | `cffi` | Used in exploit tests; network-block demos use Python's standard library. |
 
 These are pinned via `uv.lock` for reproducible dev environments,
 not pinned via `pyproject.toml` for end users.

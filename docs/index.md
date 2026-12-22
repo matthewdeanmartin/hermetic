@@ -35,8 +35,8 @@ account of what hermetic does and does not defend against.
 **As a CLI wrapper** around any Python console script:
 
 ```bash
-hermetic --no-network -- http https://example.com
-# hermetic: blocked action: network disabled: DNS(example.com)
+hermetic --no-network -- python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:9/")'
+# hermetic: blocked action: network disabled
 ```
 
 **As a library** inside your own code:

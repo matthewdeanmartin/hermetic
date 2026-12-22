@@ -3,21 +3,21 @@
 A five-minute tour. Install `hermetic-seal`, then walk through the
 examples below.
 
-## 1. Block the network for a third-party CLI
+## 1. Block the network for a Python script
 
 ```bash
-hermetic --no-network -- http https://example.com
+hermetic --no-network -- python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:9/")'
 ```
 
 Output:
 
 ```text
-hermetic: blocked action: network disabled: DNS(example.com)
+hermetic: blocked action: network disabled
 ```
 
-`http` is the [HTTPie](https://httpie.io/) console script. It tried to
-resolve `example.com`, hermetic intercepted `socket.getaddrinfo`, and the
-process exited with code `2` (the standard "blocked action" exit code).
+The target script attempts a local connection, hermetic blocks it before
+the connection is made, and the process exits with code `2` (the standard
+"blocked action" exit code).
 
 The `--` is **mandatory**. Everything before `--` is parsed by hermetic;
 everything after is forwarded verbatim to the target.

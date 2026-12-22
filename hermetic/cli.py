@@ -12,7 +12,7 @@ from hermetic.util import split_argv
 
 EXAMPLES = """\
 examples:
-  hermetic --no-network -- http https://example.com
+  hermetic --no-network -- python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:9/")'
   hermetic --no-network --allow-localhost --no-subprocess -- myapp --serve
   hermetic --fs-readonly=./sandbox --block-native -- target-cli --opt
 notes:

@@ -117,12 +117,12 @@ Use the `hermetic` command to run any Python console script, separating its argu
 
 #### CLI Examples:
 
-**Block network access for the `httpie` tool:**
+**Block a network call from a Python script:**
 
 ```bash
-$ hermetic --no-network -- http [https://example.com](https://example.com)
+$ hermetic --no-network -- python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:9/")'
 
-hermetic: blocked action: network disabled: DNS(example.com)
+hermetic: blocked action: network disabled
 ```
 
 **Run a script in a read-only filesystem where it can only read from `./sandbox`:**

@@ -130,10 +130,10 @@ environment, dynamic-code, and interpreter-mutation guards. See [Profiles](profi
 
 ## Examples
 
-Block network for HTTPie:
+Block a Python script's network call:
 
 ```bash
-hermetic --no-network -- http https://example.com
+hermetic --no-network -- python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:9/")'
 ```
 
 Allow only localhost; block subprocess; serve a dev app:
@@ -154,15 +154,15 @@ Sandbox-rooted read-only filesystem:
 hermetic --fs-readonly=./sandbox -- python my_script.py
 ```
 
-Use a `pipx`-installed tool with sandboxing applied to its venv:
+Use a `pipx`-installed Python tool with guards applied to its venv:
 
 ```bash
-hermetic --no-network -- http https://example.com
+hermetic --no-network -- my-tool --check
 # hermetic detects foreign Python, injects sitecustomize, execs the script
 ```
 
 Explicit `module:attr` form:
 
 ```bash
-hermetic --no-network -- httpie.core:main https://example.com
+hermetic --no-network -- mypackage.cli:main
 ```
