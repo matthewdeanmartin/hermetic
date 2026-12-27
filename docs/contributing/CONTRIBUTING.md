@@ -31,7 +31,7 @@ to discuss before submitting code.
 ## Getting set up
 
 ```bash
-git clone https://gitlab.com/matthewdeanmartin/hermetic
+git clone https://github.com/matthewdeanmartin/hermetic
 cd hermetic
 uv sync                    # installs the dev group
 uv run pytest              # run the test suite
@@ -141,7 +141,7 @@ notice. Do not hand-edit it.
 
 ## Reporting bugs
 
-- File an issue at <https://gitlab.com/matthewdeanmartin/hermetic>.
+- File an issue at <https://github.com/matthewdeanmartin/hermetic>.
 - Include: hermetic version, Python version, OS, the exact
   command you ran, and the full output (with `--trace` if a
   guard is involved).

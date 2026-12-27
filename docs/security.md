@@ -3,12 +3,11 @@
 ## Reporting a vulnerability
 
 If you find a way to bypass hermetic's guards in a way that is **not
-already documented** as a known limitation in
-[`spec/secure_secure.md`](https://gitlab.com/matthewdeanmartin/hermetic/-/blob/main/spec/secure_secure.md)
-or the [Threat Model](threat-model.md), please report it.
+already documented** as a known limitation in the
+[Threat Model](threat-model.md), please report it.
 
-- **Preferred:** open a private security advisory on the GitLab
-  project: <https://gitlab.com/matthewdeanmartin/hermetic>
+- **Preferred:** open a private security advisory on the GitHub
+  project: <https://github.com/matthewdeanmartin/hermetic>
 - **Alternative:** email the maintainer (see PyPI metadata for the
   current address) with the subject prefix `[hermetic security]`.
 
