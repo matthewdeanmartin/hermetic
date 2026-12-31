@@ -12,6 +12,7 @@ the developer controls the entrypoint and import order.
 from __future__ import annotations
 
 import socket
+import sys
 from pathlib import Path
 
 import pytest
@@ -168,7 +169,9 @@ class TestSubprocessGuard:
         # Should work now
         import subprocess
 
-        result = subprocess.run(["bash", "-c", "echo"], capture_output=True, text=True)
+        result = subprocess.run(
+            [sys.executable, "-c", ""], capture_output=True, text=True
+        )
         assert result.returncode == 0
 
 
@@ -366,7 +369,7 @@ class TestMultipleGuards:
             # Subprocess still works
             import subprocess
 
-            result = subprocess.run(["bash", "-c", "echo"], capture_output=True)
+            result = subprocess.run([sys.executable, "-c", ""], capture_output=True)
             assert result.returncode == 0
 
     def test_nested_contexts_merge_stricter_guards(self) -> None:
@@ -378,7 +381,7 @@ class TestMultipleGuards:
             with pytest.raises(PolicyViolation):
                 import subprocess
 
-                subprocess.run(["bash", "-c", "echo"], capture_output=True)
+                subprocess.run([sys.executable, "-c", ""], capture_output=True)
 
 
 # ============================================================================
