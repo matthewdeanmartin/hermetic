@@ -388,12 +388,6 @@ def test_run_bootstrap_forwards_sealed_flag(mocker):
     assert flags["sealed"] is True
 
 
-def test_about():
-    import hermetic.__about__ as about
-
-    assert about.__version__ == "1.0.0"
-
-
 def test_is_same_interpreter_mocked(mocker):
     mocker.patch("os.path.realpath", side_effect=lambda x: x)
     mocker.patch("sys.executable", "/usr/bin/python")

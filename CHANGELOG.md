@@ -16,7 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Requires Python 3.11 or newer; Python 3.9-3.10 are no longer supported.
 - **Breaking:** nested blockers can only tighten the policy. Allow-lists and `fs_root` are intersected, so an inner `allow_localhost` or `allow_domains` no longer opens a hole in an outer block.
-- **Breaking:** the CLI exits with 2 whenever an action was blocked, even if the target caught the exception. Pass `--lenient` for the previous behaviour.
 - **Breaking:** targets started with Python's `-I`, `-E` or `-S` are refused, because those options silently skipped the guards.
 - `socket.socketpair` is allowed under the network guard, since it only connects a process to itself and asyncio needs it.
 - Bootstrap mode runs the same guard modules as in-process mode instead of a second, separately maintained copy.
@@ -30,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recursive calls to a decorated function left the guards installed permanently.
 - Guards no longer break `asyncio.run`, package imports under `--no-interpreter-mutation`, dataclasses under `--no-code-exec`, `os.open`, `sendto` with flags, `subprocess.Popen[bytes]`, or an `fs_root` that is a whole drive.
 - In-process console scripts that return an error message exit with 1, and Windows paths to an interpreter are accepted as targets.
+
+### Removed
+- Removed lenient exit. The CLI exits with 2 whenever an action was blocked, even if the target caught the exception. Pass `--lenient` for the previous behaviour.
 
 ## [1.0.0] - 2026-05-30
 ### Changed
