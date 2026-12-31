@@ -12,8 +12,11 @@ Implemented in `hermetic/guards/network.py`.
 | `socket.create_connection` | Wrapped — checks the host before dialing. |
 | `socket.getaddrinfo` | Wrapped — DNS for a non-allowlisted host raises. |
 | `socket.gethostbyname`, `gethostbyname_ex` | Wrapped — same. |
-| `socket.socketpair`, `socket.fromfd`, `socket.fromshare` | Hard-blocked (defense against fd-resurrection bypasses). |
-| `ssl.SSLContext.wrap_socket` | Hard-blocked. |
+| `socket.fromfd`, `socket.fromshare` | Hard-blocked (defense against fd-resurrection bypasses). |
+| `socket.socketpair` | Allowed. It only connects a process to itself, and every `asyncio` event loop needs one. |
+| `ssl.SSLContext.wrap_socket` | Blocked, unless localhost or a domain is allow-listed. |
+| `asyncio` proactor loop (Windows) | Wrapped — it connects without going through `socket`. |
+| `socket.*` audit events | Checked against the same policy. Covers `_socket.socket` and references captured before the guard. |
 
 ## Allow-listing
 
@@ -33,6 +36,13 @@ Permits connections to a specific host. Matching is **suffix-based**:
   suffix) — the match is anchored to the dot boundary.
 - It does **not** allow `notexample.com` (no shared suffix).
 
+Connections are ultimately made to IP addresses, so the guard remembers
+which addresses an allowed name resolved to and permits those. Another
+site on the same address is therefore reachable as well.
+
+Nested blockers can only narrow the list: a host must be allowed by every
+active blocker that blocks the network.
+
 Multiple domains: pass `--allow-domain` repeatedly, or pass a list to
 the API.
 
@@ -42,9 +52,12 @@ These hosts are denied even if you allow-list them:
 
 - `169.254.169.254` (AWS / Azure / OpenStack / DigitalOcean)
 - `metadata.google.internal`, `metadata` (GCP)
-- `fd00:ec2::254`, `fd00:ec2:0:0:0:0:0:254` (AWS IMDSv2 IPv6)
+- `fd00:ec2::254` (AWS IMDSv2 IPv6)
 - `fe80::a9fe:a9fe` (link-local SLAAC variant)
 - `100.100.100.200` (Alibaba Cloud)
+
+Different spellings of the same address, such as `::ffff:169.254.169.254`,
+are recognised, and so is an allowed name that resolves to one of them.
 
 The motivation is credential exfiltration in cloud CI: hostile code
 that finds a way past the network guard for a normal host should not
@@ -55,20 +68,12 @@ be able to grab IAM credentials from the metadata service.
 A few honest limitations, kept here so you can decide whether to pair
 hermetic with a stronger sandbox:
 
-- **`_socket.socket` direct construction**. The C-level base class is
-  not patched — if it were, `socket.socket.__init__` would recurse
-  infinitely. Code that does `import _socket; _socket.socket(...)`
-  gets a raw socket. The patched `getaddrinfo`/`create_connection`
-  surface still applies, so the attacker also has to do their own
-  DNS, which is blocked.
-- **Captured class references**. A library that did `from socket
-  import socket` *before* hermetic installed has the original class
-  in its module dict. If it instantiates that, it bypasses
-  `GuardedSocket`. Most stdlib (and most well-known third-party)
-  modules look up `socket.socket` lazily, but not all.
 - **DoH (DNS-over-HTTPS)** through an allow-listed domain. If you
   allow-list a CDN that fronts a public DoH resolver, an attacker
   can resolve any host through it. Out of scope.
+
+- **Sockets that were already connected** when the guard was installed
+  keep working.
 
 See [Threat Model](../threat-model.md) for the full enumeration.
 

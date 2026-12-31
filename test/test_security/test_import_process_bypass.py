@@ -7,18 +7,16 @@ import builtins
 import importlib
 import importlib.machinery as mach
 import importlib.util
-import json
 import os
 import subprocess
 import sys
-import tempfile
 import zipfile
 import zipimport
 from pathlib import Path
 
 import pytest
 
-from hermetic.bootstrap import _SITE_CUSTOMIZE
+from hermetic.bootstrap import write_sitecustomize
 from hermetic.errors import PolicyViolation
 from hermetic.guards.imports_guard import install, uninstall
 
@@ -173,11 +171,11 @@ def test_loader_guards_restore_after_uninstall(tmp_path: Path) -> None:
 def test_bootstrap_import_module_enforces_same_policy(tmp_path: Path) -> None:
     """Generated sitecustomize must mirror alternate-entry-point denial."""
     _write_module(tmp_path, "bootstrap_blocked")
-    site_dir = Path(tempfile.mkdtemp(prefix="hermetic_bootstrap_test_"))
-    (site_dir / "sitecustomize.py").write_text(_SITE_CUSTOMIZE, encoding="utf-8")
+    site_dir = write_sitecustomize(
+        {"deny_imports": ["bootstrap_blocked"], "lenient": True}
+    )
     env = os.environ.copy()
-    env["HERMETIC_FLAGS_JSON"] = json.dumps({"deny_imports": ["bootstrap_blocked"]})
-    env["PYTHONPATH"] = os.pathsep.join((str(site_dir), str(tmp_path)))
+    env["PYTHONPATH"] = os.pathsep.join((site_dir, str(tmp_path)))
     code = (
         "import importlib\n"
         "try:\n"

@@ -53,20 +53,24 @@ hermetic/
 ├── resolver.py       # target-name → module/exec resolution
 ├── blocker.py        # context manager / decorator
 ├── profiles.py       # named flag bundles
-├── bootstrap.py      # AUTO-GENERATED inlined sitecustomize
+├── bootstrap.py      # copies the guards into a foreign interpreter
+├── _bootstrap_runtime.py # activates them there
+├── pytest_plugin.py  # markers and ini options
 ├── errors.py         # PolicyViolation, BootstrapError
 ├── util.py           # arg-splitting, which()
-└── guards/           # the actual monkey-patches
+└── guards/           # the actual enforcement
+    ├── audit.py      # audit hook underneath the monkey-patches
+    ├── _common.py    # recording violations, trusted sections
     ├── network.py
     ├── subprocess_guard.py
     ├── filesystem.py
-    └── imports_guard.py
-
-scripts/
-└── build_bootstrap.py   # regenerates hermetic/bootstrap.py
+    ├── imports_guard.py
+    ├── environment.py
+    ├── code_exec.py
+    └── interpreter.py
 
 spec/
-└── secure_secure.md     # security review and roadmap
+└── COPILOT_SAYS.md      # earlier security review
 
 test/
 ├── ...                  # unit tests, mirrors hermetic/ layout
@@ -75,29 +79,27 @@ test/
 
 ## When adding or changing a guard
 
-A change to any guard in `hermetic/guards/` almost always also
-needs a change to `hermetic/bootstrap.py` — the bootstrap
-sitecustomize ships an inlined copy of the same logic so that it
-works without `hermetic` being importable in the target
-interpreter.
+The modules in `hermetic/guards/` are the only implementation. Bootstrap
+mode copies those same files into the target interpreter, which has three
+consequences for them, `blocker.py`, `profiles.py`, `errors.py`, and
+`_bootstrap_runtime.py`:
+
+- Use relative imports. The copy has a different package name.
+- Import only the standard library and each other.
+- Avoid syntax newer than the oldest interpreter a target might use.
 
 The workflow:
 
-1. Edit the in-process guard in `hermetic/guards/<name>.py`.
-   Each guard module exposes its bootstrap snippet as the
-   `BOOTSTRAP_CODE` constant.
-2. Update the corresponding `BOOTSTRAP_CODE` block in the same
-   file, or extend the in-file generator.
-3. Run `python scripts/build_bootstrap.py` to regenerate
-   `hermetic/bootstrap.py`.
-4. Add tests under `test/test_guards/` for the in-process path
-   and (where it differs) under `test/test_security/` for the
-   bootstrap path.
-5. Update the relevant page under `docs/guards/` if the user-
-   visible behavior changed.
-
-The `bootstrap.py` header carries a `WARNING: AUTO-GENERATED`
-notice. Do not hand-edit it.
+1. Edit the guard in `hermetic/guards/<name>.py`. Raise with
+   `raise violation(...)` rather than `raise PolicyViolation(...)`, so that
+   the violation is recorded even if the caller swallows it.
+2. If CPython raises an [audit event](https://docs.python.org/3/library/audit_events.html)
+   for the operation, handle it in the guard's `audit.register(...)` call.
+   That is what covers references captured before the guard was installed.
+3. Add tests under `test/test_guards/`, or under `test/test_security/` for a
+   bypass. `test/test_cli_end_to_end.py` covers bootstrap mode.
+4. Update the relevant page under `docs/guards/` if the user-visible
+   behavior changed.
 
 ## When adding or changing a flag
 
@@ -105,7 +107,8 @@ notice. Do not hand-edit it.
 2. Add it to `GuardConfig` in `hermetic/profiles.py` (and to
    `BlockConfig` in `hermetic/blocker.py` if it should also be
    exposed via `hermetic_blocker(...)`).
-3. Wire it through `runner.run()` and the bootstrap flag passing.
+3. Map it in `BlockConfig.from_guard_config`, and in `from_kwargs` so that
+   bootstrap mode accepts it.
 4. Document it in `docs/cli-usage.md` and the relevant guard or
    feature page.
 5. Consider whether it should appear in any built-in profile.

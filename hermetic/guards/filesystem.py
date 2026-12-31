@@ -8,15 +8,18 @@ import contextlib
 import io
 import os
 import pathlib
+import shutil
 import sys
-from textwrap import dedent
+from collections.abc import Iterable
 from typing import Any
+from urllib.parse import parse_qs
 
-from hermetic.errors import PolicyViolation
+from . import audit
+from ._common import is_import_frame, is_trusted, violation
 
 _installed = False
-_originals: dict[str, Any] = {}
-_root: str | None = None
+_originals: list[tuple[Any, str, Any]] = []
+_dont_write_bytecode = False
 
 _PATH_WRITE_METHODS = (
     "chmod",
@@ -30,238 +33,243 @@ _PATH_WRITE_METHODS = (
     "unlink",
 )
 
+_OS_WRITE_FUNCTIONS = (
+    "remove",
+    "rename",
+    "replace",
+    "unlink",
+    "rmdir",
+    "mkdir",
+    "makedirs",
+    "chmod",
+    "chown",
+    "lchown",
+    "link",
+    "symlink",
+    "truncate",
+    "utime",
+    "mkfifo",
+    "mknod",
+    "setxattr",
+    "removexattr",
+)
+
+_SHUTIL_WRITE_FUNCTIONS = (
+    "rmtree",
+    "move",
+    "copy",
+    "copy2",
+    "copyfile",
+    "copytree",
+    "chown",
+    "make_archive",
+    "unpack_archive",
+)
+
+# Audit events that always mean the filesystem is about to change.
+_WRITE_EVENTS = (
+    "os.chflags",
+    "os.chmod",
+    "os.chown",
+    "os.link",
+    "os.mkdir",
+    "os.remove",
+    "os.removexattr",
+    "os.rename",
+    "os.rmdir",
+    "os.setxattr",
+    "os.symlink",
+    "os.truncate",
+    "os.utime",
+    "shutil.chown",
+    "shutil.copyfile",
+    "shutil.copymode",
+    "shutil.copystat",
+    "shutil.copytree",
+    "shutil.make_archive",
+    "shutil.move",
+    "shutil.rmtree",
+    "shutil.unpack_archive",
+    "_winapi.CreateJunction",
+)
+
+_WRITE_FLAGS = (
+    os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_TRUNC", 0)
+)
+
 
 def _norm(path: str) -> str:
     """Resolve a path to its normalized real location."""
-    return os.path.realpath(path)
+    return os.path.normcase(os.path.realpath(path))
 
 
 def _is_within(path: str, root: str) -> bool:
     """Check whether a path resolves inside the allowed root."""
-    p = _norm(path)
-    r = _norm(root)
-    return p == r or p.startswith(r + os.sep)
+    p, r = _norm(path), _norm(root)
+    # A filesystem root ("/", "C:\\") already ends in a separator.
+    return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
 
 
-def install(*, fs_root: str | None = None, trace: bool = False) -> None:
-    """Patch filesystem APIs to deny writes and optional out-of-root reads."""
-    global _installed, _root
+def _coerce_path(p: Any) -> str:
+    """Convert a path-like input into the path the OS will use."""
+    try:
+        # fsdecode, not str(): str(b"/etc/passwd") is a relative path.
+        return os.fsdecode(p)
+    except TypeError:
+        return str(p)
+
+
+def install(*, fs_root: str | Iterable[str] | None = None, trace: bool = False) -> None:
+    """Patch filesystem APIs to deny writes and optional out-of-root reads.
+
+    Given several roots, a path must be inside all of them to be readable.
+    """
+    global _installed, _dont_write_bytecode
     if _installed:
         return
-    _installed, _root = True, fs_root
+    _installed = True
 
-    _originals["open"] = builtins.open
-    _originals["Path.open"] = pathlib.Path.open
-    _originals["os.open"] = os.open
-    _originals["io.open"] = io.open
-    # posix.open is the C-level alias on POSIX; on Windows there's nt.open.
-    for native_mod in ("posix", "nt"):
-        nm = sys.modules.get(native_mod)
-        if nm is not None and hasattr(nm, "open"):
-            _originals[f"{native_mod}.open"] = nm.open
+    given = (fs_root,) if isinstance(fs_root, str) else tuple(fs_root or ())
+    # Resolve now, so a later chdir cannot move a relative root.
+    roots = tuple(os.path.realpath(root) for root in given if root)
 
-    for name in _PATH_WRITE_METHODS:
-        if hasattr(pathlib.Path, name):
-            _originals[f"Path.{name}"] = getattr(pathlib.Path, name)
-
-    write_ops = [
-        "remove",
-        "rename",
-        "replace",
-        "unlink",
-        "rmdir",
-        "mkdir",
-        "makedirs",
-        "chmod",
-        "chown",
-        "link",
-        "symlink",
-        "truncate",
-        "utime",
-    ]
-    for name in write_ops:
-        if hasattr(os, name):
-            _originals[f"os.{name}"] = getattr(os, name)
+    real_open = builtins.open
+    real_os_open = os.open
 
     def _trace(msg: str) -> None:
         """Emit a trace message when filesystem access is blocked."""
         if trace:
             print(f"[hermetic] {msg}", file=sys.stderr, flush=True)
 
-    def _coerce_path(p: Any) -> str:
-        """Convert a path-like input into a printable filesystem path."""
-        try:
-            return str(os.fspath(p))
-        except TypeError:
-            return str(p)
+    def _patch(owner: Any, name: str, replacement: Any) -> None:
+        """Replace an attribute and remember how to restore it."""
+        if not hasattr(owner, name):
+            return
+        original = getattr(owner, name)
+        with contextlib.suppress(AttributeError, TypeError):
+            setattr(owner, name, replacement)
+            _originals.append((owner, name, original))
+
+    def _check(file: Any, writing: bool) -> None:
+        """Reject writes and reads outside the root."""
+        # An integer is an already-open descriptor, checked when it was opened.
+        if isinstance(file, int) or is_trusted():
+            return
+        path = _coerce_path(file)
+        if writing:
+            _trace(f"blocked open write path={path}")
+            raise violation(
+                f"filesystem readonly: {path}", guard="filesystem", target=path
+            )
+        if not all(_is_within(path, root) for root in roots):
+            _trace(f"blocked open read-outside-root path={path}")
+            raise violation(
+                f"read outside sandbox root: {path}", guard="filesystem", target=path
+            )
 
     def open_guard(  # pylint: disable=keyword-arg-before-vararg
         file: Any, mode: str = "r", *a: Any, **k: Any
     ) -> Any:
         """Allow readonly opens and reject writes or out-of-root reads."""
-        path = _coerce_path(file)
-        # mode may be int (numeric flags) when open_guard is reached via
-        # os.open; the os_open_guard already translated to a string in that
-        # case. Defend anyway.
-        mode_str = mode if isinstance(mode, str) else "r"
-        if any(m in mode_str for m in ("w", "a", "x", "+")):
-            _trace(f"blocked open write path={path}")
-            raise PolicyViolation(
-                f"filesystem readonly: {path}", guard="filesystem", target=path
+        _check(file, isinstance(mode, str) and any(m in mode for m in "wax+"))
+        return real_open(file, mode, *a, **k)
+
+    def os_open_guard(
+        path: Any, flags: int, mode: int = 0o777, *, dir_fd: Any = None
+    ) -> int:
+        """Apply the open policy to `os.open`, which returns a descriptor."""
+        name = _coerce_path(path)
+        if roots and dir_fd is not None and not os.path.isabs(name):
+            # Relative to an arbitrary directory: cannot be shown to be inside.
+            _trace(f"blocked open read-outside-root path={name}")
+            raise violation(
+                f"read outside sandbox root: {name}", guard="filesystem", target=name
             )
-        if _root and not _is_within(path, _root):
-            _trace(f"blocked open read-outside-root path={path}")
-            raise PolicyViolation(
-                f"read outside sandbox root: {path}", guard="filesystem", target=path
-            )
-        return _originals["open"](file, mode, *a, **k)
+        _check(path, bool(flags & _WRITE_FLAGS))
+        return real_os_open(path, flags, mode, dir_fd=dir_fd)
 
-    WRITE_FLAGS = (
-        os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_TRUNC", 0)
-    )
-
-    def os_open_guard(path: Any, flags: int, *a: Any, **k: Any) -> Any:
-        """Translate `os.open` flags into the guarded open policy."""
-        mode = "r" if not (flags & WRITE_FLAGS) else "w"
-        return open_guard(path, mode, *a, **k)
-
-    builtins.open = open_guard
-    pathlib.Path.open = lambda self, *a, **k: open_guard(str(self), *a, **k)  # type: ignore[method-assign]
-    os.open = os_open_guard
-    # io.open is documented as identical to builtins.open. Patch it too so
-    # libraries that did `from io import open` get our guarded version.
-    with contextlib.suppress(AttributeError, TypeError):
-        io.open = open_guard
-    for native_mod in ("posix", "nt"):
-        nm = sys.modules.get(native_mod)
-        if nm is not None and hasattr(nm, "open"):
-            with contextlib.suppress(AttributeError, TypeError):
-                nm.open = os_open_guard  # type: ignore[attr-defined]
+    def path_open_guard(self: Any, *a: Any, **k: Any) -> Any:
+        """Apply the open policy to `Path.open`."""
+        return open_guard(str(self), *a, **k)
 
     def _deny(*a: Any, **k: Any) -> None:  # pylint: disable=unused-argument
         """Reject filesystem mutation helpers."""
         _trace("blocked fs mutation")
-        raise PolicyViolation("filesystem mutation disabled", guard="filesystem")
+        raise violation("filesystem mutation disabled", guard="filesystem")
 
-    for name in write_ops:
-        if hasattr(os, name):
-            setattr(os, name, _deny)
+    _patch(builtins, "open", open_guard)
+    # io.open is documented as identical to builtins.open. Patch it too so
+    # libraries that did `from io import open` get our guarded version.
+    _patch(io, "open", open_guard)
+    _patch(pathlib.Path, "open", path_open_guard)
+    _patch(os, "open", os_open_guard)
+    for name in _OS_WRITE_FUNCTIONS:
+        _patch(os, name, _deny)
     for name in _PATH_WRITE_METHODS:
-        if hasattr(pathlib.Path, name):
-            setattr(pathlib.Path, name, _deny)
+        _patch(pathlib.Path, name, _deny)
+    # shutil mutators look os.* up at call time in CPython, so patching os is
+    # usually enough, but patch the documented entry points directly as well.
+    for name in _SHUTIL_WRITE_FUNCTIONS:
+        _patch(shutil, name, _deny)
+    # posix.open is the C-level alias on POSIX; on Windows there's nt.open.
+    for native_name in ("posix", "nt"):
+        native = sys.modules.get(native_name)
+        if native is not None:
+            _patch(native, "open", os_open_guard)
 
-    # shutil mutators capture os.* references at call time in CPython, so
-    # patching os is usually enough — but third-party reimplementations or
-    # vendored copies may not. Patch the documented entry points directly.
-    shutil_mod = sys.modules.get("shutil")
-    if shutil_mod is None:
-        try:
-            import shutil as shutil_mod
-        except Exception:
-            shutil_mod = None
-    if shutil_mod is not None:
-        for name in (
-            "rmtree",
-            "move",
-            "copy",
-            "copy2",
-            "copyfile",
-            "copytree",
-            "chown",
-            "make_archive",
-            "unpack_archive",
-        ):
-            if hasattr(shutil_mod, name):
-                _originals[f"shutil.{name}"] = getattr(shutil_mod, name)
-                with contextlib.suppress(AttributeError, TypeError):
-                    setattr(shutil_mod, name, _deny)
+    # Importing an uncached module would otherwise try to write its .pyc.
+    _dont_write_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+
+    def _on_open(args: tuple[Any, ...]) -> None:
+        """Check every open, whichever API reached it."""
+        path, mode, flags = args[0], args[1], args[2] or 0
+        writing = bool(flags & _WRITE_FLAGS) or (
+            isinstance(mode, str) and any(m in mode for m in "wax+")
+        )
+        if not writing and roots:
+            try:
+                caller = sys._getframe(2)  # pylint: disable=protected-access
+            except ValueError:
+                return  # the interpreter itself, opening the script it was given
+            if is_import_frame(caller):
+                return  # imports are not confined to the root
+        _check(path, writing)
+
+    def _on_sqlite(args: tuple[Any, ...]) -> None:
+        """SQLite opens files itself; allow only memory and read-only URIs."""
+        name = _coerce_path(args[0])
+        if name in ("", ":memory:"):
+            return
+        if name.startswith("file:"):
+            path, _, query = name[len("file:") :].partition("?")
+            options = parse_qs(query)
+            if options.get("mode") == ["memory"] or path == ":memory:":
+                return
+            if options.get("mode") == ["ro"] or options.get("immutable") == ["1"]:
+                _check(path, False)
+                return
+            name = path
+        _check(name, True)
+
+    audit.register(
+        "filesystem",
+        {
+            **dict.fromkeys(_WRITE_EVENTS, lambda args: _deny()),
+            "open": _on_open,
+            "sqlite3.connect": _on_sqlite,
+        },
+    )
 
 
 def uninstall() -> None:
     """Restore the original filesystem APIs."""
-    global _originals
-    global _installed, _root
+    global _installed
     if not _installed:
         return
-    for k, v in _originals.items():
-        if "." in k:
-            mod_name, func_name = k.split(".", 1)
-            if mod_name == "os":
-                with contextlib.suppress(AttributeError, TypeError):
-                    setattr(os, func_name, v)
-            elif mod_name == "Path":
-                with contextlib.suppress(AttributeError, TypeError):
-                    setattr(pathlib.Path, func_name, v)
-            elif mod_name == "io":
-                with contextlib.suppress(AttributeError, TypeError):
-                    setattr(io, func_name, v)
-            else:
-                mod = sys.modules.get(mod_name)
-                if mod is not None:
-                    with contextlib.suppress(AttributeError, TypeError):
-                        setattr(mod, func_name, v)
-        else:
-            setattr(builtins, k, v)
-
-    _installed, _root, _originals = False, None, {}
-
-
-# --- Code for bootstrap.py generation ---
-BOOTSTRAP_CODE = dedent(r"""
-# --- fs readonly ---
-if cfg.get("fs_readonly"):
-    ROOT = cfg.get("fs_root")
-    import io as _io
-    _o = {"open": builtins.open, "Path.open": pathlib.Path.open, "os.open": os.open, "io.open": _io.open}
-    for _native_mod_name in ("posix", "nt"):
-        _native_mod = sys.modules.get(_native_mod_name)
-        if _native_mod is not None and hasattr(_native_mod, "open"):
-            _o[f"{_native_mod_name}.open"] = _native_mod.open
-    def _norm(p):
-        try: import os as _os; return _os.path.realpath(p)
-        except Exception: return p
-    def _within(p, r):
-        if not r: return False
-        P, R = _norm(p), _norm(r)
-        return P==R or P.startswith(R + ("/" if "/" in R else "\\"))
-    def _coerce_path(p):
-        try: return str(os.fspath(p))
-        except TypeError: return str(p)
-    def _open_guard(f, mode="r", *a, **k):
-        path = _coerce_path(f)
-        if not isinstance(mode, str): mode = "r"
-        if any(m in mode for m in ("w","a","x","+")): _tr(f"blocked open write path={path}"); raise _HPolicy("fs readonly")
-        if ROOT and not _within(path, ROOT): _tr(f"blocked open read-outside-root path={path}"); raise _HPolicy("read outside root")
-        return _o["open"](f, mode, *a, **k)
-    WRITE_FLAGS = getattr(os, "O_WRONLY", 2) | getattr(os, "O_RDWR", 4) | getattr(os, "O_APPEND", 8) | getattr(os, "O_CREAT", 1) | getattr(os, "O_TRUNC", 0)
-    def os_open_guard(path, flags, *a, **k):
-        mode = "r" if not (flags & WRITE_FLAGS) else "w"
-        return _open_guard(path, mode, *a, **k)
-
-    builtins.open = _open_guard
-    pathlib.Path.open = lambda self,*a,**k: _open_guard(str(self), *a, **k)
-    os.open = os_open_guard
-    try: _io.open = _open_guard
-    except (AttributeError, TypeError): pass
-    for _native_mod_name in ("posix", "nt"):
-        _native_mod = sys.modules.get(_native_mod_name)
-        if _native_mod is not None and hasattr(_native_mod, "open"):
-            try: setattr(_native_mod, "open", os_open_guard)
-            except (AttributeError, TypeError): pass
-    def _deny_fs(*a,**k): _tr("blocked fs mutation"); raise _HPolicy("fs mutation disabled")
-    for name in ("remove","rename","replace","unlink","rmdir","mkdir","makedirs","chmod","chown","link","symlink","truncate","utime"):
-        if hasattr(os, name):
-            setattr(os, name, _deny_fs)
-    for name in ("chmod","hardlink_to","mkdir","rename","replace","rmdir","symlink_to","touch","unlink"):
-        if hasattr(pathlib.Path, name):
-            setattr(pathlib.Path, name, _deny_fs)
-    try:
-        import shutil as _shutil
-    except Exception:
-        _shutil = None
-    if _shutil is not None:
-        for name in ("rmtree","move","copy","copy2","copyfile","copytree","chown","make_archive","unpack_archive"):
-            if hasattr(_shutil, name):
-                try: setattr(_shutil, name, _deny_fs)
-                except (AttributeError, TypeError): pass
-""")
+    audit.unregister("filesystem")
+    for owner, name, original in reversed(_originals):
+        setattr(owner, name, original)
+    _originals.clear()
+    sys.dont_write_bytecode = _dont_write_bytecode
+    _installed = False

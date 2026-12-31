@@ -116,6 +116,7 @@ environment, dynamic-code, and interpreter-mutation guards. See [Profiles](profi
 |---|---|
 | `--trace` | Print one structured line to stderr for every blocked action. |
 | `--seal` | Once installed, refuse to uninstall. Raises the bar against one-line bypass; not bulletproof. See [Sealed Mode](sealed-mode.md). |
+| `--lenient` | Keep the target's exit status when it catches a blocked action itself. |
 | `--version` | Print version and exit. |
 | `-h`, `--help` | Print help and exit. |
 
@@ -124,8 +125,8 @@ environment, dynamic-code, and interpreter-mutation guards. See [Profiles](profi
 | Code | Meaning |
 |---|---|
 | `0` (or anything the target returns) | Target ran to completion. The target's exit code is propagated. |
-| `2` | A guard blocked an action — `PolicyViolation` raised. |
-| `1` | Hermetic itself failed (bad flags, target not found, bootstrap error). |
+| `2` | A guard blocked an action, even if the target caught the exception (unless `--lenient`). Also bad flags. |
+| `1` | Hermetic itself failed (target not found, guards could not be installed, or Python options that would skip them). |
 | `127` | (Windows bootstrap mode only) Target executable not found. |
 
 ## Examples

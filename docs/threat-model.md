@@ -67,40 +67,34 @@ mitigated to some degree but not eliminated.
 - **Already-loaded native extensions** — once a `.so` / `.pyd` is
   in memory, hermetic can't evict it. `--block-native` prevents
   *new* native loads.
-- **`_ctypes` private internals** — partially patched but not
+- **`_ctypes` private internals** — library loading and symbol lookup raise
+  audit events and are blocked, but the module is not covered
   exhaustive. Determined code can rebuild `CDLL` from
   `_ctypes._SimpleCData` plus `_FuncPtr`.
 
 ### Captured references
 
-- Any module that did `from socket import socket` (or `from subprocess import Popen`, etc.) **before hermetic installed**
-  holds the original callable in its dict. Hermetic's
-  monkey-patches replace the *attribute on the source module*,
-  not every existing reference. `urllib3` keeps an internal pool
-  of socket references. `requests` doesn't.
-- Mitigation: hermetic should be installed as early as possible
-  in the process. The CLI runner installs guards *before*
-  importing the target. The bootstrap-mode `sitecustomize` runs
-  before any user code.
+- Code that did `from socket import socket` (or `from subprocess import Popen`, etc.) **before hermetic installed**
+  keeps the original callable, because monkey-patches replace the name on the source module and nothing else.
+- Mitigation: a CPython [audit hook](https://docs.python.org/3/library/sys.html#sys.addaudithook) underneath the
+  monkey-patches. CPython reports network, process, file, `ctypes`, and unpickling operations to it at the operation
+  itself, whichever reference was used to get there.
+- Still open: operations with no audit event, such as reading an `os.environ` that was captured earlier, or calling a
+  captured `eval`.
 
 ### Patch removal
 
-- `hermetic.guards.uninstall_all()` is publicly importable.
-  Attacker code can call it, restoring the originals from
-  hermetic's own module globals.
-- Mitigation: `--seal` / `sealed=True`. Once sealed, the
-  uninstall path is a no-op for the rest of the process. Not
-  bulletproof — a determined attacker can still walk
-  `gc.get_objects()` to find the originals — but it raises the
-  bar from one line to many. See [Sealed Mode](sealed-mode.md).
+- Calling `hermetic.guards.uninstall_all()` removes the guards unless they are sealed. With `--seal` / `sealed=True` it
+  does nothing.
+- Python offers no way to remove an audit hook, but the hook consults ordinary Python objects to decide what to block.
+  Code that reaches into `hermetic.guards.audit` can empty them. Sealing does not prevent that.
+  See [Sealed Mode](sealed-mode.md).
 
 ### Network: residual surface
 
-- **`_socket.socket` direct construction** — the C-level base
-  class isn't patched. (Patching it causes infinite recursion in
-  `socket.socket.__init__`.) An attacker who knows this gets a
-  raw socket, but still has to do their own DNS, which `--no-network`
-  blocks via `getaddrinfo`.
+- **Shared addresses** — connections are made to IP addresses, so
+  `--allow-domain` permits the addresses that an allowed name resolved to.
+  Any other site on the same address (common with CDNs) is reachable too.
 - **DNS-over-HTTPS through an allow-listed domain** — out of
   scope. If you allow a CDN that fronts a public DoH resolver,
   any host is reachable by name.
@@ -109,8 +103,6 @@ mitigated to some degree but not eliminated.
 
 ### Subprocess: residual surface
 
-- **Captured `subprocess.Popen` references** — same class as the
-  socket case.
 - **C extensions that call `CreateProcessW` / `fork(2)` directly**
   — the Python-visible primitives `_winapi.CreateProcess` (Windows)
   and `_posixsubprocess.fork_exec` (POSIX) are patched, but a
@@ -145,8 +137,7 @@ fine.
 
 ## Reading further
 
-- `spec/secure_secure.md` in the repo — full security review and
-  hardening plan, with a phased roadmap.
+- `spec/COPILOT_SAYS.md` in the repo — an earlier security review.
 - `exploits/` directory — concrete bypass demonstrations.
 - [Security](security.md) page — reporting and disclosure policy.
 - [Sealed Mode](sealed-mode.md) — opt-in irreversible install.

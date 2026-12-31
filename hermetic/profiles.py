@@ -27,6 +27,8 @@ class GuardConfig:
     deny_imports: list[str] = field(default_factory=list)
     trace: bool = False
     sealed: bool = False
+    # Keep the target's own exit status even if it caught a violation.
+    lenient: bool = False
 
     # --- block_* aliases for naming parity with BlockConfig ---
 

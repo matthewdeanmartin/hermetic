@@ -1,11 +1,14 @@
 # test/test_coverage_boost.py
+import shutil
 import socket
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from hermetic.bootstrap import _SITE_CUSTOMIZE, write_sitecustomize
+import hermetic
+from hermetic.bootstrap import write_sitecustomize
 from hermetic.errors import BootstrapError, PolicyViolation
 from hermetic.guards import uninstall_all
 from hermetic.profiles import GuardConfig
@@ -133,11 +136,11 @@ def test_run_policy_violation(mocker):
         "hermetic.runner.resolve",
         return_value=TargetSpec(module="mod", attr="func", mode="inprocess"),
     )
-    mocker.patch("hermetic.runner.install_all")
+    mocker.patch("hermetic.blocker.install_all")
     mocker.patch(
         "hermetic.runner.invoke_inprocess", side_effect=PolicyViolation("bad thing")
     )
-    mocker.patch("hermetic.runner.uninstall_all")
+    mocker.patch("hermetic.blocker.uninstall_all")
 
     cfg = GuardConfig(no_network=True)
     res = run("target", ["target"], cfg)
@@ -158,26 +161,16 @@ def test_config_to_flags():
     assert flags["sealed"] is True
 
 
-def test_generated_bootstrap_includes_hardened_guard_surfaces():
-    for token in (
-        "def bind(self, address):",
-        "socket.socketpair = _guard_socketpair",
-        "socket.fromfd = _guard_fromfd",
-        "socket.fromshare = _guard_fromshare",
-        "100.100.100.200",
-        "check_call",
-        "getoutput",
-        "getstatusoutput",
-        "posix_spawn",
-        "import multiprocessing as _mp",
-        "import io as _io",
-        "copytree",
-        "guarded_import_module",
-        "_guard_path_find_spec",
-        "_guard_source_exec",
-        "_deny_dynamic",
-    ):
-        assert token in _SITE_CUSTOMIZE
+def test_bootstrap_ships_the_real_guard_modules():
+    site_dir = Path(write_sitecustomize({}))
+    try:
+        package = Path(hermetic.__file__).parent
+        shipped = site_dir / "_hermetic_bootstrap"
+        for source in [*(package / "guards").glob("*.py"), package / "blocker.py"]:
+            copy = shipped / source.relative_to(package)
+            assert copy.read_bytes() == source.read_bytes()
+    finally:
+        shutil.rmtree(site_dir)
 
 
 def test_run_bootstrap_win32(mocker):

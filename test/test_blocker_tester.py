@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import types
 
 import pytest
@@ -130,7 +131,7 @@ def test_hermetic_blocker_installs_with_expected_sections(reset_blocker_state):
     assert args["subproc"] is None  # disabled
     assert (
         isinstance(args["fs"], dict)
-        and args["fs"]["fs_root"] == "/sandbox"
+        and args["fs"]["fs_root"] == os.path.realpath("/sandbox")
         and args["fs"]["trace"] is True
     )
     assert isinstance(args["imports"], dict) and args["imports"]["trace"] is True
@@ -169,10 +170,9 @@ def test_nested_contexts_merge_policies(reset_blocker_state):
     with hermetic_blocker(block_network=True, allow_domains=["outer.example"]):
         with hermetic_blocker(block_subprocess=True, allow_domains=["inner.example"]):
             merged = R.calls["install_all"][-1]
-            assert merged["net"]["allow_domains"] == [
-                "outer.example",
-                "inner.example",
-            ]
+            # The inner blocker does not block the network, so it cannot add
+            # a domain to what the outer one permits.
+            assert merged["net"]["allow_domains"] == ["outer.example"]
             assert merged["subproc"] == {"trace": False}
 
 

@@ -4,23 +4,31 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess  # nosec
 import sys
-from textwrap import dedent
-from typing import Any
+from typing import Any, NoReturn
 
-try:
-    from typing import Never  # Python 3.11+
-except ImportError:
-    from typing import Never  # Python 3.9/3.10
-
-import contextlib
-
-from hermetic.errors import PolicyViolation
+from . import audit
+from ._common import violation
 
 _originals: dict[str, object] = {}
 _installed = False
+
+_SPAWN_EVENTS = (
+    "subprocess.Popen",
+    "os.system",
+    "os.exec",
+    "os.fork",
+    "os.forkpty",
+    "os.posix_spawn",
+    "os.spawn",
+    "os.startfile",
+    "os.startfile/2",
+    "pty.spawn",
+    "_winapi.CreateProcess",
+)
 
 
 def install(*, trace: bool = False) -> None:
@@ -130,16 +138,28 @@ def install(*, trace: bool = False) -> None:
         if trace:
             print(f"[hermetic] {msg}", file=sys.stderr, flush=True)
 
-    def _raise(*a: Any, **k: Any) -> Never:  # pylint: disable=unused-argument
+    def _raise(*a: Any, **k: Any) -> NoReturn:  # pylint: disable=unused-argument
         """Reject process creation through any patched entry point."""
         _trace("blocked subprocess reason=no-subprocess")
-        raise PolicyViolation("subprocess disabled", guard="subprocess")
+        raise violation("subprocess disabled", guard="subprocess")
+
+    original_popen: Any = subprocess.Popen
+
+    class BlockedPopen(original_popen):  # type: ignore[misc]
+        """Stand-in that stays a class, for `Popen[bytes]` and subclasses."""
+
+        def __init__(self, *a: Any, **k: Any) -> None:
+            """Reject process creation."""
+            # pylint: disable=super-init-not-called,unused-argument
+            _raise()
+
+    replacements: dict[tuple[Any, str], Any] = {(subprocess, "Popen"): BlockedPopen}
 
     for mod, funcs in targets.items():
         for name in funcs:
             if hasattr(mod, name):
                 try:
-                    setattr(mod, name, _raise)
+                    setattr(mod, name, replacements.get((mod, name), _raise))
                 except (AttributeError, TypeError):
                     # Some C-level slots are read-only; skip.
                     pass
@@ -150,12 +170,15 @@ def install(*, trace: bool = False) -> None:
         except (AttributeError, TypeError):
             pass
 
+    audit.register("subprocess", dict.fromkeys(_SPAWN_EVENTS, lambda args: _raise()))
+
 
 def uninstall() -> None:
     """Restore the original subprocess and spawn entry points."""
     global _installed
     if not _installed:
         return
+    audit.unregister("subprocess")
     for key, original_func in _originals.items():
         # Special-case nested attribute (e.g., multiprocessing.Process.start)
         if key == "multiprocessing.Process.start":
@@ -172,43 +195,3 @@ def uninstall() -> None:
             setattr(mod, func_name, original_func)
     _installed = False
     _originals.clear()
-
-
-# --- Code for bootstrap.py generation ---
-BOOTSTRAP_CODE = dedent(r"""
-# --- subprocess ---
-if cfg.get("no_subprocess"):
-    def _deny_exec(*a,**k): _tr("blocked subprocess reason=no-subprocess"); raise _HPolicy("subprocess disabled")
-    targets = {
-        "subprocess": ("Popen", "run", "call", "check_output", "check_call", "getoutput", "getstatusoutput"),
-        "os": ("system", "execv", "execve", "execl", "execle", "execlp", "execlpe", "execvp", "execvpe", "fork", "forkpty", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe", "posix_spawn", "posix_spawnp", "startfile"),
-        "asyncio": ("create_subprocess_exec", "create_subprocess_shell"),
-    }
-    extra_modules = [
-        ("_posixsubprocess", ("fork_exec",)),
-        ("posix", ("fork", "forkpty", "system", "posix_spawn", "posix_spawnp")),
-        ("nt", ("system", "startfile", "execv", "execve", "execvp", "execvpe", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe")),
-        ("pty", ("fork", "spawn", "openpty")),
-        ("_winapi", ("CreateProcess",)),
-    ]
-    for mod_name, funcs in extra_modules:
-        try:
-            mod = __import__(mod_name)
-        except Exception:
-            mod = None
-        if mod is not None:
-            targets[mod] = funcs
-    try:
-        import multiprocessing as _mp
-    except Exception:
-        _mp = None
-    for mod_name, funcs in targets.items():
-        mod = __import__(mod_name) if isinstance(mod_name, str) else mod_name
-        for name in funcs:
-            if hasattr(mod, name):
-                try: setattr(mod, name, _deny_exec)
-                except (AttributeError, TypeError): pass
-    if _mp is not None:
-        try: _mp.Process.start = _deny_exec
-        except (AttributeError, TypeError): pass
-""")

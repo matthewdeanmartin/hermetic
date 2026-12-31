@@ -5,15 +5,10 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Iterator, MutableMapping
-from textwrap import dedent
-from typing import Any, TypeVar, cast
+from typing import Any, NoReturn, TypeVar, cast
 
-try:
-    from typing import Never
-except ImportError:
-    from typing import Never
-
-from hermetic.errors import PolicyViolation
+from . import audit
+from ._common import violation
 
 _installed = False
 _originals: dict[str, Any] = {}
@@ -36,15 +31,15 @@ class _GuardedEnviron(MutableMapping[_KT, _VT]):
         if self._trace_enabled:
             print(f"[hermetic] {msg}", file=sys.stderr, flush=True)
 
-    def _deny_read(self) -> Never:
+    def _deny_read(self) -> NoReturn:
         """Reject any attempt to inspect environment state."""
         self._trace("blocked environment read")
-        raise PolicyViolation("environment disabled", guard="environment")
+        raise violation("environment disabled", guard="environment")
 
-    def _deny_write(self) -> Never:
+    def _deny_write(self) -> NoReturn:
         """Reject any attempt to mutate environment state."""
         self._trace("blocked environment mutation")
-        raise PolicyViolation("environment mutation disabled", guard="environment")
+        raise violation("environment mutation disabled", guard="environment")
 
     def __getitem__(self, key: _KT) -> _VT:
         """Block environment key lookups."""
@@ -139,12 +134,12 @@ def install(*, trace: bool = False) -> None:
     def _deny_read(*a: Any, **k: Any) -> None:  # pylint: disable=unused-argument
         """Reject helper-based environment reads."""
         _trace("blocked environment read")
-        raise PolicyViolation("environment disabled", guard="environment")
+        raise violation("environment disabled", guard="environment")
 
     def _deny_write(*a: Any, **k: Any) -> None:  # pylint: disable=unused-argument
         """Reject helper-based environment mutations."""
         _trace("blocked environment mutation")
-        raise PolicyViolation("environment mutation disabled", guard="environment")
+        raise violation("environment mutation disabled", guard="environment")
 
     os.environ = cast(Any, _GuardedEnviron(os.environ, trace=trace))
     if hasattr(os, "environb"):
@@ -154,12 +149,21 @@ def install(*, trace: bool = False) -> None:
     os.putenv = _deny_write
     os.unsetenv = _deny_write
 
+    audit.register(
+        "environment",
+        {
+            "os.putenv": lambda args: _deny_write(),
+            "os.unsetenv": lambda args: _deny_write(),
+        },
+    )
+
 
 def uninstall() -> None:
     """Restore the original environment APIs."""
     global _installed
     if not _installed:
         return
+    audit.unregister("environment")
     os.environ = _originals["os.environ"]
     os.getenv = _originals["os.getenv"]
     os.putenv = _originals["os.putenv"]
@@ -168,53 +172,3 @@ def uninstall() -> None:
         os.environb = _originals["os.environb"]
     _originals.clear()
     _installed = False
-
-
-BOOTSTRAP_CODE = dedent(r"""
-# --- environment ---
-if cfg.get("no_environment"):
-    class _GuardedEnviron:
-        def __init__(self, trace_enabled=False):
-            self._trace_enabled = trace_enabled
-        def _trace(self, msg):
-            if self._trace_enabled:
-                print(f"[hermetic] {msg}", file=sys.stderr, flush=True)
-        def _deny_read(self):
-            self._trace("blocked environment read")
-            raise _HPolicy("environment disabled")
-        def _deny_write(self):
-            self._trace("blocked environment mutation")
-            raise _HPolicy("environment mutation disabled")
-        def __getitem__(self, key): self._deny_read()
-        def __setitem__(self, key, value): self._deny_write()
-        def __delitem__(self, key): self._deny_write()
-        def __iter__(self): self._deny_read()
-        def __len__(self): self._deny_read()
-        def get(self, key, default=None): self._deny_read()
-        def copy(self): self._deny_read()
-        def items(self): self._deny_read()
-        def keys(self): self._deny_read()
-        def values(self): self._deny_read()
-        def __contains__(self, key): self._deny_read()
-        def pop(self, key, default=None): self._deny_write()
-        def popitem(self): self._deny_write()
-        def clear(self): self._deny_write()
-        def setdefault(self, key, default=None): self._deny_write()
-        def update(self, *args, **kwargs): self._deny_write()
-        def __repr__(self): self._deny_read()
-
-    def _deny_env_read(*a, **k):
-        _tr("blocked environment read")
-        raise _HPolicy("environment disabled")
-
-    def _deny_env_write(*a, **k):
-        _tr("blocked environment mutation")
-        raise _HPolicy("environment mutation disabled")
-
-    os.environ = _GuardedEnviron(trace_enabled=trace)
-    if hasattr(os, "environb"):
-        os.environb = _GuardedEnviron(trace_enabled=trace)
-    os.getenv = _deny_env_read
-    os.putenv = _deny_env_write
-    os.unsetenv = _deny_env_write
-""")

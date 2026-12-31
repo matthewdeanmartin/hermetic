@@ -5,6 +5,52 @@ that a test really is hermetic, not just hermetic-on-this-laptop.
 This page collects patterns for using hermetic in `pytest` and
 similar frameworks.
 
+## The pytest plugin
+
+Installing hermetic also installs a pytest plugin. It does nothing until you
+ask it to, either for the whole project:
+
+```toml
+# pyproject.toml
+[tool.pytest.ini_options]
+hermetic_block = ["network", "subprocess"]
+hermetic_allow_localhost = true
+```
+
+or for individual tests, with the arguments of `hermetic_blocker`:
+
+```python
+@pytest.mark.hermetic(fs_readonly=True)
+def test_only_reads(): ...
+
+@pytest.mark.no_hermetic  # ignore the project-wide settings
+def test_real_api(): ...
+```
+
+| Option | Meaning |
+|---|---|
+| `hermetic_block` | Any of `network`, `subprocess`, `filesystem`, `environment`, `code_exec`, `interpreter`, `native`. |
+| `hermetic_profile` | A named [profile](profiles.md). |
+| `hermetic_allow_localhost`, `hermetic_allow_domains`, `hermetic_deny_imports` | As for `hermetic_blocker`. |
+| `hermetic_strict` | Fail tests whose code swallowed a violation. Default `true`. |
+
+Marker arguments override the project's settings for that test. Only the
+test body is guarded, so fixtures can still start servers or write files.
+
+In strict mode a violation fails the test even if something caught it. When
+you expect one, clear it:
+
+```python
+@pytest.mark.hermetic(block_network=True)
+def test_reports_offline(hermetic_violations):
+    with pytest.raises(PolicyViolation):
+        my_module.refresh_from_api()
+    hermetic_violations.clear()
+```
+
+The rest of this page uses `hermetic_blocker` directly, which gives you
+finer control.
+
 ## A pytest fixture for "no network"
 
 ```python

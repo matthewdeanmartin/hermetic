@@ -6,6 +6,7 @@ import argparse
 import sys
 
 from hermetic.__about__ import __version__
+from hermetic.errors import BootstrapError
 from hermetic.profiles import GuardConfig, apply_profile
 from hermetic.runner import run
 from hermetic.util import split_argv
@@ -40,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-domain",
         action="append",
         default=[],
-        help="Allow connections to domain substring (repeatable).",
+        help="Allow connections to a domain and its subdomains (repeatable).",
     )
     p.add_argument(
         "--no-subprocess", action="store_true", help="Disable subprocess execution."
@@ -97,6 +98,14 @@ def build_parser() -> argparse.ArgumentParser:
             "uninstall_all() but is not bulletproof."
         ),
     )
+    p.add_argument(
+        "--lenient",
+        action="store_true",
+        help=(
+            "Keep the target's exit status when it catches a blocked action. "
+            "By default any blocked action makes hermetic exit with 2."
+        ),
+    )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument(
         "--", dest="--", action="store_true", help=argparse.SUPPRESS
@@ -124,6 +133,7 @@ def parse_hermetic_args(argv: list[str]) -> GuardConfig:
         deny_imports=list(ns.deny_import or []),
         trace=bool(ns.trace),
         sealed=bool(getattr(ns, "seal", False)),
+        lenient=bool(ns.lenient),
     )
     for prof in ns.profile or []:
         cfg = apply_profile(cfg, prof)
@@ -147,4 +157,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = parse_hermetic_args(split.hermetic_argv)
     target = split.target_argv[0]
     target_argv = split.target_argv
-    return run(target, target_argv, cfg)
+    try:
+        return run(target, target_argv, cfg)
+    except BootstrapError as e:
+        print(f"hermetic: {e}", file=sys.stderr)
+        return 1

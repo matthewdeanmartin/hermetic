@@ -10,11 +10,14 @@ from hermetic.errors import PolicyViolation
 from hermetic.guards.network import install, uninstall
 
 
-def test_socketpair_blocked():
+def test_socketpair_allowed():
+    # It only connects a process to itself, and every asyncio loop needs one.
     install(allow_localhost=False, allow_domains=[], trace=False)
     try:
-        with pytest.raises(PolicyViolation, match="socketpair"):
-            socket.socketpair()
+        a, b = socket.socketpair()
+        with a, b:
+            a.sendall(b"hi")
+            assert b.recv(2) == b"hi"
     finally:
         uninstall()
 

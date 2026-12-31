@@ -50,6 +50,8 @@ All arguments are keyword-only.
 | `deny_imports` | `Iterable[str]` | `()` | Same as repeated `--deny-import`. |
 | `trace` | `bool` | `False` | Same as `--trace`. |
 | `sealed` | `bool` | `False` | Same as `--seal`. See [Sealed Mode](sealed-mode.md). |
+| `strict` | `bool` | `False` | Raise on exit if the guarded code caught a violation. See [below](#violations-that-get-swallowed). |
+| `profile` | `str \| None` | `None` | Start from a named [profile](profiles.md). |
 
 ## `with_hermetic(...)`
 
@@ -69,12 +71,17 @@ def process_data():
     return requests.get("https://api.internal.com/data")
 ```
 
+It also works on `async def` functions and generators. The guard is active
+while the body runs, not just while the coroutine or generator is created.
+Because guards are process-wide, other tasks are guarded too while a
+decorated coroutine is suspended.
+
 ## Nesting and reentrancy
 
 Guards are global monkey-patches — they affect the whole interpreter,
 including all threads. `hermetic_blocker` is reference-counted:
-nested entries combine their policies (the **union** wins, never the
-intersection), and guards are removed only when the outermost
+an action is permitted only if **every** active blocker permits it, and
+guards are removed only when the outermost
 context exits.
 
 ```python
@@ -91,7 +98,10 @@ with hermetic_blocker(block_network=True):
 
 This means an inner block **cannot weaken** an outer block. You
 cannot `with hermetic_blocker(...): ...` your way back to a
-permissive policy.
+permissive policy. Allow-lists are intersected: with
+`allow_domains=["a.com", "b.com"]` outside and `["b.com", "c.com"]`
+inside, only `b.com` is reachable, and a path must be inside both
+`fs_root`s.
 
 ## Catching policy violations
 
@@ -113,6 +123,24 @@ with hermetic_blocker(block_subprocess=True):
 
 If you don't catch it, the exception propagates normally. The CLI
 runner catches it at the top level and exits with code `2`.
+
+## Violations that get swallowed
+
+Library code often wraps calls in `except Exception`, which also catches
+`PolicyViolation` and hides it. Every blocked action is therefore recorded:
+
+```python
+with hermetic_blocker(block_network=True) as guard:
+    refresh_cache()  # swallows the error internally
+
+for violation in guard.violations:
+    print(violation.guard, violation.target)  # network api.example.com
+```
+
+With `strict=True`, leaving the block raises `PolicyViolation` if any were
+recorded. It is off by default because hermetic cannot tell a violation you
+caught on purpose from one that was swallowed by accident. Call
+`guard.violations.clear()` after one you expected.
 
 ## Threading caveats
 

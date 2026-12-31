@@ -87,6 +87,5 @@ relevant native extensions. In practice this means `cryptography`,
 
 - Hermetic is deterministic given the same flags and the same
   Python interpreter.
-- The bootstrap-mode `sitecustomize.py` is generated from
-  versioned source (`scripts/build_bootstrap.py`) and committed
-  into the repo. Builds are reproducible from a tagged release.
+- Bootstrap mode runs the guard modules of the installed release, copied
+  unchanged into the target interpreter.

@@ -28,4 +28,30 @@ jobs:
       - name: Run make check
         run: chmod +x ./*.sh && uv run make check
 
+  # The guards patch interpreter internals that differ by platform and version.
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --python "${{ matrix.python }}"
+
+      - name: Run tests
+        run: uv run --no-sync pytest test -q --timeout=60 --session-timeout=600

@@ -1,5 +1,7 @@
 """Guard module orchestration for bulk install and uninstall operations."""
 
+from __future__ import annotations
+
 from typing import Any
 
 from . import imports_guard  # nosec
@@ -36,7 +38,15 @@ def install_all(**kwargs: Any) -> None:
         interpreter.install(**kwargs["interp"])
 
 
-def uninstall_all() -> None:
+def _remove_all() -> None:
     """Remove installed guards in reverse dependency order."""
     for guard in reversed(_all_guards):
         guard.uninstall()
+
+
+def uninstall_all() -> None:
+    """Remove installed guards, unless a sealed blocker made them permanent."""
+    from .. import blocker  # pylint: disable=import-outside-toplevel,cyclic-import
+
+    if not blocker._SEALED:  # pylint: disable=protected-access
+        _remove_all()

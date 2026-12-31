@@ -67,14 +67,9 @@ Each is replaced with a callable that raises `PolicyViolation`.
   `cryptography`, etc. — if they're already imported when hermetic
   runs, their C code is in memory and reachable via Python. Hermetic
   cannot evict them.
-- **Captured references**. `from ctypes import CDLL` before
-  hermetic installs gives the caller the unpatched class. Same
-  class of bypass as the other guards.
-- **`_ctypes` private internals**. Some internal types
-  (`_ctypes._SimpleCData`, `_FuncPtr`) are not in the deny list.
-  An attacker who knows them can build a `CDLL`-equivalent. The
-  spec/secure_secure.md document tracks this as a known
-  partially-mitigated bypass.
+- **`_ctypes` private internals**. Loading a library and looking up a
+  symbol raise audit events and are blocked, whichever reference was
+  used. The rest of the module is not covered.
 - **Arbitrary user-defined loaders**. Hermetic guards CPython's
   standard extension loader and `_imp` dynamic-loading hooks, but it
   cannot recognize every third-party object that may execute native

@@ -22,6 +22,10 @@ generation is itself suspicious.
 - **Import-time compilation** for normal module loading. Hermetic
   allows this on purpose so guarded programs can still import Python
   modules.
+- **`namedtuple` and `@dataclass`**, which generate their methods with
+  `eval` and `exec`. Most modules could not be imported without them.
+- **Captured `eval` / `exec`**. Unpickling through a `pickle` imported
+  earlier is blocked, but there is no usable audit event for these two.
 
 ## Examples
 

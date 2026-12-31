@@ -73,6 +73,18 @@ open("./sandbox/../outside.txt")        # raises (normalized path escapes)
 Symlinks inside the sandbox that point outside are blocked because
 `realpath` resolves them before the containment check.
 
+## Beyond `open()`
+
+CPython's audit events are checked too, so these are covered as well:
+
+- `io.FileIO`, `os.*` functions, and `open` references captured before the
+  guard was installed.
+- `sqlite3.connect`. Only in-memory databases and read-only URIs
+  (`file:data.db?mode=ro` with `uri=True`) are allowed.
+
+Imports may read from outside the root. While the guard is active, Python
+does not write `.pyc` files.
+
 ## What it does *not* catch
 
 - **Symlink racing** between `realpath` and `open`. Hermetic does

@@ -45,11 +45,16 @@ uv run python -m hermetic --help
 ## Repo layout pointers
 
 - `hermetic/guards/` — the actual policy enforcement (network, subprocess, filesystem, env, code_exec, imports, interpreter)
-- `hermetic/bootstrap.py` — generated `sitecustomize` for foreign-interpreter runs; must stay in parity with each guard's `BOOTSTRAP_CODE` template
+- `hermetic/guards/audit.py` — audit hook underneath the monkeypatches; catches references captured before a guard was installed
+- `hermetic/bootstrap.py` — copies the guard modules unchanged into foreign interpreters; there is no second implementation
+- `hermetic/pytest_plugin.py` — marker and ini options for test suites
 - `test/test_security/` — bypass tests; a new bypass class belongs here with a failing test alongside the fix
 - `docs/threat-model.md`, `docs/security.md`, `spec/COPILOT_SAYS.md` — what's already known/in-scope/out-of-scope
 
 ## Hermetic-specific guidance
 
 - The threat model is explicit: hermetic is **not** a security boundary, it's a noisy guard rail. Don't add complexity claiming otherwise.
-- When fixing a network/fs/subprocess guard, mirror the change into the guard's `BOOTSTRAP_CODE` template **and** `hermetic/bootstrap.py` so in-process and bootstrap installs stay in parity (this is a documented source of drift — see `spec/COPILOT_SAYS.md`).
+- Bootstrap mode copies `hermetic/guards/`, `blocker.py`, `profiles.py`, `errors.py` and `_bootstrap_runtime.py` under another package name. They must use relative imports and only the standard library.
+- Raise with `raise violation(...)` from `guards/_common.py`, not `PolicyViolation(...)`, so violations swallowed by `except Exception` are still recorded.
+- Nested blockers may only tighten the policy (`BlockConfig.tightened_by`). Composing a profile with extra settings is a union (`|`). Do not mix the two up.
+- Anything that stops guards from loading must stop the target too; never fail open.

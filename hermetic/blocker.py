@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
+import os
 import threading
-from collections.abc import Iterable
-from contextlib import AbstractAsyncContextManager, ContextDecorator, suppress
-from dataclasses import dataclass, field
-from typing import Any
+from collections.abc import Callable, Iterable
+from contextlib import AbstractAsyncContextManager, ContextDecorator
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
-from hermetic.guards import install_all, uninstall_all
+from .errors import PolicyViolation
+from .guards import _remove_all, audit, filesystem, install_all, network, uninstall_all
+from .guards._common import add_sink, remove_sink, trusted
+
+if TYPE_CHECKING:
+    from .profiles import GuardConfig
 
 # Process-wide merged policy state for guard activation.
 _LOCK = threading.RLock()
 _ACTIVE_CONFIGS: list[BlockConfig] = []
-# Sealed latch: once set, _reapply_guards_locked() refuses to weaken the
-# active policy and refuses to uninstall. The latch is per-process and
-# never resets — opting in is an irreversible choice. Bypass requires
-# walking the module's attributes via gc/inspect, which raises the bar
-# above one-line removal.
+# Sealed latch: once set, the active policy can only get stricter and
+# guards.uninstall_all() does nothing. The latch is per-process and never
+# resets. Code that reaches into these modules can still undo it, but not by
+# calling a public function.
 _SEALED = False
 
 
@@ -28,7 +35,8 @@ class BlockConfig:
     block_network: bool = False
     block_subprocess: bool = False
     fs_readonly: bool = False
-    fs_root: str | None = None
+    # A tuple means that a path must be inside every one of the roots.
+    fs_root: str | tuple[str, ...] | None = None
     block_environment: bool = False
     block_code_exec: bool = False
     block_interpreter_mutation: bool = False
@@ -38,6 +46,27 @@ class BlockConfig:
     deny_imports: list[str] = field(default_factory=list)
     trace: bool = False
     sealed: bool = False
+    # Raise on exit if a violation was caught by the guarded code.
+    strict: bool = False
+
+    @classmethod
+    def from_guard_config(cls, cfg: GuardConfig) -> BlockConfig:
+        """Convert the CLI-style config into its programmatic equivalent."""
+        return cls(
+            block_network=cfg.no_network,
+            block_subprocess=cfg.no_subprocess,
+            fs_readonly=cfg.fs_readonly,
+            fs_root=cfg.fs_root,
+            block_environment=cfg.no_environment,
+            block_code_exec=cfg.no_code_exec,
+            block_interpreter_mutation=cfg.no_interpreter_mutation,
+            block_native=cfg.block_native,
+            allow_localhost=cfg.allow_localhost,
+            allow_domains=list(cfg.allow_domains),
+            deny_imports=list(cfg.deny_imports),
+            trace=cfg.trace,
+            sealed=cfg.sealed,
+        )
 
     @classmethod
     def from_kwargs(cls, **kw: Any) -> BlockConfig:
@@ -63,6 +92,7 @@ class BlockConfig:
             "deny_imports": "deny_imports",
             "trace": "trace",
             "sealed": "sealed",
+            "strict": "strict",
         }
         data: dict[str, Any] = {}
         for k, v in kw.items():
@@ -72,11 +102,15 @@ class BlockConfig:
         return cls(**data)
 
     def __or__(self, other: BlockConfig) -> BlockConfig:
-        """Merge two policies; stricter settings win.  Alias for ``merged_with``."""
+        """Compose two policies.  Alias for ``merged_with``."""
         return self.merged_with(other)
 
     def merged_with(self, other: BlockConfig) -> BlockConfig:
-        """Combine two policies so the stricter settings win."""
+        """Compose two descriptions of one policy, such as a profile and extras.
+
+        Every setting is unioned, including the allow-lists. Nested blockers
+        are combined by ``tightened_by`` instead.
+        """
         return BlockConfig(
             block_network=self.block_network or other.block_network,
             block_subprocess=self.block_subprocess or other.block_subprocess,
@@ -93,14 +127,58 @@ class BlockConfig:
             deny_imports=list(dict.fromkeys(self.deny_imports + other.deny_imports)),
             trace=self.trace or other.trace,
             sealed=self.sealed or other.sealed,
+            strict=self.strict or other.strict,
         )
+
+    def tightened_by(self, inner: BlockConfig) -> BlockConfig:
+        """Return the policy in force when ``inner`` is nested in this one.
+
+        An action is permitted only if both policies permit it, so allow-lists
+        are intersected. A policy that does not block the network has no say in
+        what may be reached, and its allow-list is ignored.
+        """
+        merged = self.merged_with(inner)
+        if self.block_network and inner.block_network:
+            merged.allow_localhost = self.allow_localhost and inner.allow_localhost
+            merged.allow_domains = network.intersect_domains(
+                self.allow_domains, inner.allow_domains
+            )
+        else:
+            source = self if self.block_network else inner
+            merged.allow_localhost = source.allow_localhost
+            merged.allow_domains = list(source.allow_domains)
+        merged.fs_root = _narrowest(
+            (*_roots(self), *_roots(inner)),
+        )
+        return merged
+
+
+def _roots(cfg: BlockConfig) -> tuple[str, ...]:
+    """Return the read roots that a config enforces."""
+    if not cfg.fs_readonly or not cfg.fs_root:
+        return ()
+    return (cfg.fs_root,) if isinstance(cfg.fs_root, str) else tuple(cfg.fs_root)
+
+
+def _narrowest(roots: tuple[str, ...]) -> str | tuple[str, ...] | None:
+    """Drop roots that contain another root and so add no restriction."""
+    # pylint: disable=protected-access
+    kept: list[str] = []
+    for root in dict.fromkeys(roots):
+        if any(filesystem._is_within(other, root) for other in kept):
+            continue
+        kept = [other for other in kept if not filesystem._is_within(root, other)]
+        kept.append(root)
+    if len(kept) > 1:
+        return tuple(kept)
+    return kept[0] if kept else None
 
 
 def _effective_config() -> BlockConfig:
-    """Merge all active blocker configs into one effective policy."""
+    """Combine the active blockers so that none can loosen another."""
     cfg = BlockConfig()
     for item in _ACTIVE_CONFIGS:
-        cfg = cfg.merged_with(item)
+        cfg = cfg.tightened_by(item)
     return cfg
 
 
@@ -137,14 +215,27 @@ def _install_for_config(cfg: BlockConfig) -> None:
 
 def _reapply_guards_locked() -> None:
     """Reinstall guards to reflect the current active blocker stack."""
-    if _SEALED:
-        # In sealed mode, never uninstall; only widen / re-apply policy.
+    # audit.transaction keeps the old policy enforced for other threads while
+    # the monkeypatches are swapped; trusted() exempts the swap itself.
+    with trusted(), audit.transaction():
+        if _SEALED:
+            if _ACTIVE_CONFIGS:
+                # Collapse to one entry: nothing is ever removed once sealed.
+                _ACTIVE_CONFIGS[:] = [_effective_config()]
+                _remove_all()
+                _install_for_config(_ACTIVE_CONFIGS[0])
+            return
+        uninstall_all()
         if _ACTIVE_CONFIGS:
             _install_for_config(_effective_config())
-        return
-    uninstall_all()
-    if _ACTIVE_CONFIGS:
-        _install_for_config(_effective_config())
+
+
+def _forget_locked(cfg: BlockConfig) -> None:
+    """Drop one activation of a config, matched by identity."""
+    for index in range(len(_ACTIVE_CONFIGS) - 1, -1, -1):
+        if _ACTIVE_CONFIGS[index] is cfg:
+            del _ACTIVE_CONFIGS[index]
+            return
 
 
 class _HermeticBlocker(
@@ -152,33 +243,48 @@ class _HermeticBlocker(
 ):
     """Manage a blocker policy as a sync or async context manager."""
 
-    __slots__ = ("_entered", "cfg")
-
     def __init__(self, cfg: BlockConfig) -> None:
         """Store the policy that should be applied on entry."""
         self.cfg = cfg
-        self._entered = False
+        # Actions blocked while this blocker was active, including any whose
+        # exception was caught before it got here.
+        self.violations: list[PolicyViolation] = []
+        self._activations: list[BlockConfig] = []
 
     # ---- sync protocol ----
     def __enter__(self) -> _HermeticBlocker:
         """Activate this blocker policy for the current process."""
         global _SEALED
         with _LOCK:
-            _ACTIVE_CONFIGS.append(self.cfg)
+            # A copy per activation, with the root fixed before any chdir.
+            active = replace(self.cfg)
+            if roots := _roots(self.cfg):
+                active.fs_root = _narrowest(tuple(map(os.path.realpath, roots)))
+            _ACTIVE_CONFIGS.append(active)
+            try:
+                _reapply_guards_locked()
+            except BaseException:
+                _forget_locked(active)
+                _reapply_guards_locked()
+                raise
             if self.cfg.sealed:
                 _SEALED = True
-            _reapply_guards_locked()
-            self._entered = True
+            self._activations.append(active)
+            add_sink(self.violations)
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Remove this blocker policy and restore the merged state."""
         with _LOCK:
-            if self._entered:
-                self._entered = False
-                with suppress(ValueError):
-                    _ACTIVE_CONFIGS.remove(self.cfg)
+            if not self._activations:
+                return
+            active = self._activations.pop()
+            remove_sink(self.violations)
+            if not _SEALED:
+                _forget_locked(active)
                 _reapply_guards_locked()
+        if self.cfg.strict and exc_type is None and self.violations:
+            raise swallowed(self.violations)
         # don’t suppress exceptions
 
     # ---- async protocol ----
@@ -190,6 +296,84 @@ class _HermeticBlocker(
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         """Tear down the blocker policy after an async context exits."""
         return self.__exit__(exc_type, exc, tb)
+
+    # ---- decorator protocol ----
+    def __call__(self, func: Any) -> Any:
+        """Guard every call of ``func`` for as long as its body runs.
+
+        Calling a coroutine or generator function only creates an object. The
+        guard has to cover the later execution, not that call. Each call gets
+        its own blocker, so recursion and threads do not share state.
+        """
+
+        def fresh() -> _HermeticBlocker:
+            return _HermeticBlocker(self.cfg)
+
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def coroutine(*args: Any, **kwargs: Any) -> Any:
+                with fresh():
+                    return await func(*args, **kwargs)
+
+            return coroutine
+
+        if inspect.isasyncgenfunction(func):
+            return _guard_async_generator(func, fresh)
+
+        if inspect.isgeneratorfunction(func):
+
+            @functools.wraps(func)
+            def generator(*args: Any, **kwargs: Any) -> Any:
+                with fresh():
+                    return (yield from func(*args, **kwargs))
+
+            return generator
+
+        @functools.wraps(func)
+        def call(*args: Any, **kwargs: Any) -> Any:
+            with fresh():
+                return func(*args, **kwargs)
+
+        return call
+
+
+def _guard_async_generator(
+    func: Callable[..., Any], fresh: Callable[[], _HermeticBlocker]
+) -> Any:
+    """Wrap an async generator function, forwarding asend and athrow."""
+
+    @functools.wraps(func)
+    async def async_generator(*args: Any, **kwargs: Any) -> Any:
+        with fresh():
+            inner = func(*args, **kwargs)
+            try:
+                item = await inner.asend(None)
+                while True:
+                    try:
+                        sent = yield item
+                    except GeneratorExit:
+                        raise
+                    except BaseException as exc:
+                        item = await inner.athrow(exc)
+                    else:
+                        item = await inner.asend(sent)
+            except StopAsyncIteration:
+                return
+            finally:
+                await inner.aclose()
+
+    return async_generator
+
+
+def swallowed(violations: list[PolicyViolation]) -> PolicyViolation:
+    """Describe violations that the guarded code caught and carried on from."""
+    unique = list(dict.fromkeys(str(v) for v in violations))
+    return PolicyViolation(
+        f"blocked action caught by the guarded code: {'; '.join(unique)}",
+        guard=violations[0].guard,
+        target=violations[0].target,
+    )
 
 
 def hermetic_blocker(
@@ -208,6 +392,7 @@ def hermetic_blocker(
     deny_imports: Iterable[str] = (),
     trace: bool = False,
     sealed: bool = False,
+    strict: bool = False,
     profile: str | None = None,
 ) -> _HermeticBlocker:
     """Build a blocker that applies the requested hermetic guards.
@@ -222,6 +407,10 @@ def hermetic_blocker(
 
         # 3. Named profile
         hermetic_blocker(profile="net-hermetic")
+
+    Blocked actions are listed in the blocker's ``violations``, even if the
+    guarded code caught the exception. With ``strict=True`` leaving the block
+    raises ``PolicyViolation`` when there were any.
     """
     if _config is not None:
         if not isinstance(_config, BlockConfig):
@@ -244,31 +433,16 @@ def hermetic_blocker(
             deny_imports=list(deny_imports or ()),
             trace=trace,
             sealed=sealed,
+            strict=strict,
         )
 
     if profile is not None:
-        from hermetic.profiles import PROFILES  # avoid circular at module level
+        from .profiles import PROFILES  # avoid circular at module level
 
         prof = PROFILES.get(profile)
         if prof is None:
             raise ValueError(f"Unknown hermetic profile: {profile!r}")
-        # Convert GuardConfig → BlockConfig fields and merge
-        profile_cfg = BlockConfig(
-            block_network=prof.no_network,
-            block_subprocess=prof.no_subprocess,
-            fs_readonly=prof.fs_readonly,
-            fs_root=prof.fs_root,
-            block_environment=prof.no_environment,
-            block_code_exec=prof.no_code_exec,
-            block_interpreter_mutation=prof.no_interpreter_mutation,
-            block_native=prof.block_native,
-            allow_localhost=prof.allow_localhost,
-            allow_domains=list(prof.allow_domains),
-            deny_imports=list(prof.deny_imports),
-            trace=prof.trace,
-            sealed=prof.sealed,
-        )
-        cfg = cfg | profile_cfg
+        cfg = cfg | BlockConfig.from_guard_config(prof)
 
     return _HermeticBlocker(cfg)
 

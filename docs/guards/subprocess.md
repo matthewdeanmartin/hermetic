@@ -48,11 +48,12 @@ these libraries are not blocked from importing — but their actual
 exec calls still go through `subprocess.Popen` or `os.exec*`, which
 are patched.
 
+References captured before the guard was installed, such as an earlier
+`from subprocess import Popen`, are stopped by CPython's audit events for
+process creation.
+
 ## What it does *not* catch
 
-- **Captured-reference bypass**. Libraries that did `from subprocess
-  import Popen` before hermetic ran hold the unpatched callable.
-  This is the same class of issue as the network guard.
 - **Shell metacharacter use through other allowed mechanisms**. If
   you allow `os.system` (you can't with this guard, but
   hypothetically) or your tool already invokes a shell directly via

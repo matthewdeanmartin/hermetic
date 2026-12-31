@@ -3,19 +3,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
+import ipaddress
 import socket
 import ssl
 import sys
 from collections.abc import Iterable
-from textwrap import dedent
 from typing import Any
 
-from hermetic.errors import PolicyViolation
+from . import audit
+from ._common import is_trusted, trusted, violation
 
 # State
 _originals: dict[str, Any] = {}
 _installed = False
+
+# Which hostnames each address was resolved from. Connections are made to
+# addresses, so an allow-list of names needs this to recognise them. It outlives
+# a single install because nested blockers reinstall the guard; entries only
+# matter while one of their hostnames is allowed by the current policy.
+_resolved: dict[str, set[str]] = {}
 
 # Deny well-known cloud metadata endpoints even if DNS allowed.
 # IPv6 forms and link-local SLAAC variants included — AWS IMDSv2 supports
@@ -25,24 +33,32 @@ _METADATA_HOSTS: set[str] = {
     "metadata.google.internal",  # GCP
     "metadata",  # short-form GCP alias when search-domain matches
     "fd00:ec2::254",  # AWS IMDSv2 IPv6
-    "fd00:ec2:0:0:0:0:0:254",
     "fe80::a9fe:a9fe",  # link-local SLAAC variant
     "100.100.100.200",  # Alibaba Cloud metadata
 }
 
 _LOCALHOST = {"127.0.0.1", "::1", "localhost", "0.0.0.0"}  # nosec
 
-# Strict loopback set for bind(): does NOT include wildcard addresses.
-# 0.0.0.0 and :: (and the empty-string idiom) bind to *every* interface,
-# which would let an attacker accept inbound connections on a real NIC
-# and exfiltrate by waiting for a peer to dial in. The 127.0.0.0/8 range
-# is loopback-only on every modern OS; we accept any address in it.
-_BIND_LOOPBACK_LITERALS = {"127.0.0.1", "::1", "localhost"}
-
 
 def _normalize_host(host: str) -> str:
-    """Normalize a hostname for policy checks."""
-    return (host or "").strip().lower().rstrip(".")
+    """Normalize a hostname or IP literal for policy checks."""
+    name = (host or "").strip().lower().rstrip(".")
+    try:
+        address = ipaddress.ip_address(name.split("%", 1)[0])
+    except ValueError:
+        return name
+    # ::ffff:127.0.0.1 is 127.0.0.1 as far as policy is concerned.
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+def _is_loopback(host: str) -> bool:
+    """Check whether a normalized host only reaches this machine."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _domain_matches(host: str, domain: str) -> bool:
@@ -50,6 +66,32 @@ def _domain_matches(host: str, domain: str) -> bool:
     h = _normalize_host(host)
     d = _normalize_host(domain)
     return bool(d) and (h == d or h.endswith(f".{d}"))
+
+
+def intersect_domains(first: Iterable[str], second: Iterable[str]) -> list[str]:
+    """Return the domains that both allow-lists permit."""
+    a, b = list(first), list(second)
+    both = [d for d in a if any(_domain_matches(d, other) for other in b)]
+    both += [d for d in b if any(_domain_matches(d, other) for other in a)]
+    return list(dict.fromkeys(both))
+
+
+def _host_from(addr: Any) -> str:
+    """Extract the host component from a socket-style address."""
+    try:
+        host = addr[0] if isinstance(addr, (tuple, list)) and addr else addr
+        if isinstance(host, (bytes, bytearray)):
+            return bytes(host).decode("ascii", "replace")
+        return str(host)
+    except Exception:
+        return ""
+
+
+def _remember(host: Any, addresses: Iterable[Any]) -> None:
+    """Record the addresses that an allowed hostname resolved to."""
+    name = _normalize_host(_host_from(host))
+    for address in addresses:
+        _resolved.setdefault(_normalize_host(str(address)), set()).add(name)
 
 
 def install(
@@ -83,43 +125,45 @@ def install(
         if trace:
             print(f"[hermetic] {msg}", file=sys.stderr, flush=True)
 
-    def _host_from(addr: Any) -> str:
-        """Extract the host component from a socket-style address."""
-        try:
-            if isinstance(addr, (tuple, list)) and len(addr) >= 1:
-                return str(addr[0])
-            return str(addr)
-        except Exception:
-            return ""
-
     def _is_allowed(host: str) -> bool:
         """Check whether a host is permitted by the current network policy."""
         h = _normalize_host(host)
         if h in _METADATA_HOSTS:
             return False
-        if allow_localhost and h in _LOCALHOST:
+        if allow_localhost and (h in _LOCALHOST or _is_loopback(h)):
             return True
-        return any(_domain_matches(h, d) for d in allowed)
+        names = {h} | _resolved.get(h, set())
+        return any(_domain_matches(name, d) for name in names for d in allowed)
 
-    def _bind_allowed(address: Any) -> bool:
-        """Allow only loopback-style bind targets."""
-        # Inbound listeners on a real interface let an attacker exfiltrate
-        # by waiting for a peer to connect in. Permit only literal loopback
-        # addresses; reject wildcards (0.0.0.0, ::, "") which would expose
-        # the listener on every interface, and reject the abstract /
-        # ephemeral case (empty host) for the same reason.
+    def _check(api: str, address: Any) -> None:
+        """Reject traffic to an address outside the policy."""
         host = _host_from(address)
-        h = _normalize_host(host)
-        if not h:
-            return False
-        if h in _BIND_LOOPBACK_LITERALS:
-            return True
-        # 127.0.0.0/8 is reserved as loopback on every modern OS — accept
-        # any address in that block (e.g. 127.0.0.2 used by some test
-        # harnesses).
-        if h.startswith("127."):
-            return True
-        return False
+        if is_trusted() or _is_allowed(host):
+            return
+        _trace(f"blocked socket.{api} host={host} reason=no-network")
+        raise violation(
+            f"network disabled: {api}({host})", guard="network", target=host
+        )
+
+    def _check_dns(api: str, host: Any) -> None:
+        """Reject lookups of a name outside the policy."""
+        name = _host_from(host)
+        if is_trusted() or _is_allowed(name):
+            return
+        _trace(f"blocked socket.{api} host={name} reason=no-network")
+        raise violation(f"network disabled: DNS({name})", guard="network", target=name)
+
+    def _check_bind(address: Any) -> None:
+        """Allow only loopback bind targets."""
+        # Inbound listeners on a real interface let an attacker exfiltrate
+        # by waiting for a peer to connect in. Permit only loopback; reject
+        # wildcards (0.0.0.0, ::, "") which would expose the listener on
+        # every interface.
+        host = _host_from(address)
+        if is_trusted() or _is_loopback(_normalize_host(host)):
+            return
+        _trace(f"blocked socket.bind host={host} reason=no-network")
+        raise violation(f"network disabled: bind({host})", guard="network", target=host)
 
     _socket_base: Any = _originals["socket_cls"]
 
@@ -128,41 +172,32 @@ def install(
 
         def connect(self, address: Any) -> Any:
             """Permit allowed outbound connections and reject the rest."""
-            host = _host_from(address)
-            if _is_allowed(host):
-                return super().connect(address)
-            _trace(f"blocked socket.connect host={host} reason=no-network")
-            raise PolicyViolation(
-                f"network disabled: connect({host})", guard="network", target=host
-            )
+            _check("connect", address)
+            return super().connect(address)
 
         def connect_ex(self, address: Any) -> int:
             """Mirror `connect_ex` while denying disallowed destinations."""
             host = _host_from(address)
-            if _is_allowed(host):
+            if is_trusted() or _is_allowed(host):
                 return int(super().connect_ex(address))
             _trace(f"blocked socket.connect_ex host={host} reason=no-network")
+            # Report failure the way connect_ex does, but still record it.
+            violation(
+                f"network disabled: connect_ex({host})", guard="network", target=host
+            )
             return errno.EACCES
 
-        def sendto(self, data: Any, address: Any) -> Any:
+        def sendto(self, data: Any, *args: Any) -> Any:
             """Permit datagram sends only to allowed destinations."""
-            host = _host_from(address)
-            if _is_allowed(host):
-                return super().sendto(data, address)
-            _trace(f"blocked socket.sendto host={host} reason=no-network")
-            raise PolicyViolation(
-                f"network disabled: sendto({host})", guard="network", target=host
-            )
+            # sendto(data, address) or sendto(data, flags, address)
+            if args:
+                _check("sendto", args[-1])
+            return super().sendto(data, *args)
 
         def bind(self, address: Any) -> Any:
             """Permit binds only on loopback-style interfaces."""
-            if _bind_allowed(address):
-                return super().bind(address)
-            host = _host_from(address)
-            _trace(f"blocked socket.bind host={host} reason=no-network")
-            raise PolicyViolation(
-                f"network disabled: bind({host})", guard="network", target=host
-            )
+            _check_bind(address)
+            return super().bind(address)
 
         if hasattr(_socket_base, "sendmsg"):
 
@@ -174,78 +209,62 @@ def install(
                 address: Any = None,
             ) -> Any:
                 """Permit `sendmsg` only for allowed destinations."""
-                host = _host_from(address)
-                if _is_allowed(host):
-                    return super().sendmsg(buffers, ancdata, flags, address)
-                _trace(f"blocked socket.sendmsg host={host} reason=no-network")
-                raise PolicyViolation(
-                    f"network disabled: sendmsg({host})", guard="network", target=host
-                )
+                # No address: the socket is connected, and connect was checked.
+                if address is not None:
+                    _check("sendmsg", address)
+                return super().sendmsg(buffers, ancdata, flags, address)
 
     def create_connection_guard(address: Any, *a: Any, **k: Any) -> Any:
         """Guard `socket.create_connection` with the active network policy."""
-        host = _host_from(address)
-        if _is_allowed(host):
-            return _originals["create_connection"](address, *a, **k)
-        _trace(f"blocked socket.create_connection host={host} reason=no-network")
-        raise PolicyViolation(
-            f"network disabled: create_connection({host})", guard="network", target=host
-        )
+        _check("create_connection", address)
+        return _originals["create_connection"](address, *a, **k)
 
     def getaddrinfo_guard(host: Any, *a: Any, **k: Any) -> Any:
         """Guard DNS resolution through `socket.getaddrinfo`."""
-        if _is_allowed(str(host)):
-            return _originals["getaddrinfo"](host, *a, **k)
-        _trace(f"blocked socket.getaddrinfo host={host} reason=no-network")
-        raise PolicyViolation(
-            f"network disabled: DNS({host})", guard="network", target=str(host)
-        )
+        _check_dns("getaddrinfo", host)
+        found = _originals["getaddrinfo"](host, *a, **k)
+        _remember(host, [entry[4][0] for entry in found])
+        return found
 
-    def gethostbyname_guard(host: Any, *a: Any, **k: Any) -> Any:
+    def gethostbyname_guard(host: Any) -> Any:
         """Guard `socket.gethostbyname` lookups."""
-        if _is_allowed(str(host)):
-            return _originals["gethostbyname"](host, *a, **k)
-        _trace(f"blocked socket.gethostbyname host={host} reason=no-network")
-        raise PolicyViolation(
-            f"network disabled: DNS({host})", guard="network", target=str(host)
-        )
+        _check_dns("gethostbyname", host)
+        found = _originals["gethostbyname"](host)
+        _remember(host, [found])
+        return found
 
-    def gethostbyname_ex_guard(host: Any, *a: Any, **k: Any) -> Any:
+    def gethostbyname_ex_guard(host: Any) -> Any:
         """Guard `socket.gethostbyname_ex` lookups."""
-        if _is_allowed(str(host)):
-            return _originals["gethostbyname_ex"](host, *a, **k)
-        _trace(f"blocked socket.gethostbyname_ex host={host} reason=no-network")
-        raise PolicyViolation(
-            f"network disabled: DNS({host})", guard="network", target=str(host)
-        )
+        _check_dns("gethostbyname_ex", host)
+        found = _originals["gethostbyname_ex"](host)
+        _remember(host, found[2])
+        return found
 
     def wrap_socket_guard(self: Any, sock: Any, *a: Any, **k: Any) -> Any:
-        """Reject TLS wrapping that could hide outbound socket use."""
-        # pylint: disable=unused-argument
+        """Reject TLS when the policy permits no peer to speak it with."""
+        if allow_localhost or allowed:
+            # The socket's own connect is what decides which peers are reachable.
+            return _originals["wrap_socket"](self, sock, *a, **k)
         _trace("blocked ssl.SSLContext.wrap_socket reason=no-network")
-        raise PolicyViolation("network disabled: TLS", guard="network", target="TLS")
+        raise violation("network disabled: TLS", guard="network", target="TLS")
 
-    def socketpair_guard(*a: Any, **k: Any) -> Any:  # pylint: disable=unused-argument
-        """Reject creation of socketpair IPC channels."""
-        # socketpair creates an in-process bidirectional channel. Block by
-        # default — anything legitimately needing IPC can use a Pipe or Queue.
-        _trace("blocked socket.socketpair reason=no-network")
-        raise PolicyViolation(
-            "network disabled: socketpair", guard="network", target="socketpair"
-        )
+    def socketpair_guard(*a: Any, **k: Any) -> Any:
+        """Permit socketpair, which only ever connects a process to itself."""
+        # Every asyncio event loop needs one. On Windows it is emulated with a
+        # loopback connection, which must not depend on allow_localhost.
+        with trusted():
+            return _originals["socketpair"](*a, **k)
 
     def fromfd_guard(*a: Any, **k: Any) -> Any:  # pylint: disable=unused-argument
         """Reject reconstruction of sockets from file descriptors."""
         # Reconstructing a socket from a leaked fd bypasses our class. Block.
         _trace("blocked socket.fromfd reason=no-network")
-        raise PolicyViolation(
-            "network disabled: fromfd", guard="network", target="fromfd"
-        )
+        raise violation("network disabled: fromfd", guard="network", target="fromfd")
 
     def fromshare_guard(*a: Any, **k: Any) -> Any:  # pylint: disable=unused-argument
         """Reject reconstruction of sockets from shared state."""
         _trace("blocked socket.fromshare reason=no-network")
-        raise PolicyViolation(
+        raise violation(
             "network disabled: fromshare", guard="network", target="fromshare"
         )
 
@@ -263,15 +282,55 @@ def install(
         socket.fromfd = fromfd_guard
     if "fromshare" in _originals and hasattr(socket, "fromshare"):
         socket.fromshare = fromshare_guard
-    # NOTE on _socket: we deliberately do NOT replace _socket.socket.
-    # socket.socket inherits from _socket.socket, so swapping the C base
-    # class causes infinite recursion in socket.socket.__init__. The
-    # bypass remains: code that does `_socket.socket(...)` directly
-    # avoids GuardedSocket. That's a known limitation documented in
-    # spec/secure_secure.md — the surrounding network functions
-    # (getaddrinfo, create_connection, gethostbyname) are all still
-    # patched, so the attacker also has to do their own DNS, which we
-    # block.
+
+    # The Windows proactor loop connects through _overlapped, which neither
+    # calls socket.connect nor raises an audit event.
+    proactor: Any = getattr(
+        getattr(asyncio, "windows_events", None), "IocpProactor", None
+    )
+    if proactor is not None:
+        _originals["proactor.connect"] = proactor.connect
+        _originals["proactor.sendto"] = proactor.sendto
+
+        def proactor_connect(self: Any, conn: Any, address: Any) -> Any:
+            """Guard connections made by the Windows proactor event loop."""
+            _check("connect", address)
+            return _originals["proactor.connect"](self, conn, address)
+
+        def proactor_sendto(
+            self: Any, conn: Any, buf: Any, flags: int = 0, addr: Any = None
+        ) -> Any:
+            """Guard datagrams sent by the Windows proactor event loop."""
+            if addr is not None:
+                _check("sendto", addr)
+            return _originals["proactor.sendto"](self, conn, buf, flags, addr)
+
+        proactor.connect = proactor_connect
+        proactor.sendto = proactor_sendto
+
+    def _on_sendmsg(args: tuple[Any, ...]) -> None:
+        """Check the destination of an unconnected `sendmsg`."""
+        if args[1] is not None:
+            _check("sendmsg", args[1])
+
+    def _on_reverse_dns(args: tuple[Any, ...]) -> None:
+        """Check a reverse lookup; loopback never leaves the machine."""
+        if not _is_loopback(_normalize_host(_host_from(args[0]))):
+            _check_dns("gethostbyaddr", args[0])
+
+    audit.register(
+        "network",
+        {
+            "socket.connect": lambda args: _check("connect", args[1]),
+            "socket.sendto": lambda args: _check("sendto", args[1]),
+            "socket.sendmsg": _on_sendmsg,
+            "socket.bind": lambda args: _check_bind(args[1]),
+            "socket.getaddrinfo": lambda args: _check_dns("getaddrinfo", args[0]),
+            "socket.gethostbyname": lambda args: _check_dns("gethostbyname", args[0]),
+            "socket.gethostbyaddr": _on_reverse_dns,
+            "socket.getnameinfo": _on_reverse_dns,
+        },
+    )
 
 
 def uninstall() -> None:
@@ -279,6 +338,7 @@ def uninstall() -> None:
     global _installed
     if not _installed:
         return
+    audit.unregister("network")
     socket.socket = _originals["socket_cls"]  # type: ignore[misc]
     if _originals.get("SocketType") is not None:
         socket.SocketType = _originals["SocketType"]
@@ -293,131 +353,9 @@ def uninstall() -> None:
         socket.fromfd = _originals["fromfd"]
     if "fromshare" in _originals and hasattr(socket, "fromshare"):
         socket.fromshare = _originals["fromshare"]
+    if "proactor.connect" in _originals:
+        proactor: Any = getattr(asyncio, "windows_events").IocpProactor  # noqa: B009
+        proactor.connect = _originals["proactor.connect"]
+        proactor.sendto = _originals["proactor.sendto"]
     _originals.clear()
     _installed = False
-
-
-# --- Code for bootstrap.py generation ---
-BOOTSTRAP_CODE = dedent(r"""
-# --- network ---
-if cfg.get("no_network"):
-    _orig_socket = socket.socket
-    _orig_socket_type = getattr(socket, "SocketType", None)
-    _orig_create_connection = socket.create_connection
-    _orig_getaddrinfo = socket.getaddrinfo
-    _orig_gethostbyname = socket.gethostbyname
-    _orig_gethostbyname_ex = socket.gethostbyname_ex
-    _orig_wrap_socket = ssl.SSLContext.wrap_socket
-    if hasattr(socket, "socketpair"):
-        _orig_socketpair = socket.socketpair
-    if hasattr(socket, "fromfd"):
-        _orig_fromfd = socket.fromfd
-    if hasattr(socket, "fromshare"):
-        _orig_fromshare = socket.fromshare
-
-    ALLOW_LOCAL = bool(cfg.get("allow_localhost"))
-    ALLOW_DOMAINS = set([d.lower() for d in cfg.get("allow_domains", []) if d])
-    META = {
-        "169.254.169.254",
-        "metadata.google.internal",
-        "metadata",
-        "fd00:ec2::254",
-        "fd00:ec2:0:0:0:0:0:254",
-        "fe80::a9fe:a9fe",
-        "100.100.100.200",
-    }
-    LOCAL = {"127.0.0.1","::1","localhost","0.0.0.0"} # nosec
-    BIND_LOOPBACK = {"127.0.0.1","::1","localhost"}
-
-    def _host_from(addr):
-        try:
-            if isinstance(addr, (tuple, list)) and len(addr) >= 1: return str(addr[0])
-            return str(addr)
-        except Exception: return ""
-
-    def _norm_host(host): return (host or "").strip().lower().rstrip(".")
-    def _domain_match(host, domain):
-        h, d = _norm_host(host), _norm_host(domain)
-        return bool(d) and (h == d or h.endswith("." + d))
-
-    def _is_net_allowed(host:str)->bool:
-        h = _norm_host(host)
-        if h in META: return False
-        if ALLOW_LOCAL and h in LOCAL: return True
-        return any(_domain_match(h, d) for d in ALLOW_DOMAINS)
-
-    def _bind_allowed(address):
-        host = _host_from(address)
-        h = _norm_host(host)
-        if not h: return False
-        if h in BIND_LOOPBACK: return True
-        if h.startswith("127."): return True
-        return False
-
-    class GuardedSocket(_orig_socket):
-        def connect(self, address):
-            host = _host_from(address)
-            if _is_net_allowed(host): return super().connect(address)
-            _tr(f"blocked socket.connect host={host}"); raise _HPolicy("network disabled")
-        def connect_ex(self, address):
-            host = _host_from(address)
-            if _is_net_allowed(host): return super().connect_ex(address)
-            _tr(f"blocked socket.connect_ex host={host}"); return errno.EACCES
-        def sendto(self, data, address):
-            host = _host_from(address)
-            if _is_net_allowed(host): return super().sendto(data, address)
-            _tr(f"blocked socket.sendto host={host}"); raise _HPolicy("network disabled")
-        def bind(self, address):
-            if _bind_allowed(address): return super().bind(address)
-            host = _host_from(address)
-            _tr(f"blocked socket.bind host={host}"); raise _HPolicy("network disabled")
-        if hasattr(_orig_socket, "sendmsg"):
-            def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
-                host = _host_from(address)
-                if _is_net_allowed(host): return super().sendmsg(buffers, ancdata, flags, address)
-                _tr(f"blocked socket.sendmsg host={host}"); raise _HPolicy("network disabled")
-
-    def _guard_create_connection(addr, *a, **k):
-        host = _host_from(addr)
-        if _is_net_allowed(host): return _orig_create_connection(addr, *a, **k)
-        _tr(f"blocked socket.create_connection host={host}"); raise _HPolicy("network disabled")
-
-    def _guard_getaddrinfo(host, *a, **k):
-        if _is_net_allowed(str(host)): return _orig_getaddrinfo(host, *a, **k)
-        _tr(f"blocked socket.getaddrinfo host={host}"); raise _HPolicy("network disabled")
-
-    def _guard_gethostbyname(host, *a, **k):
-        if _is_net_allowed(str(host)): return _orig_gethostbyname(host, *a, **k)
-        _tr(f"blocked socket.gethostbyname host={host}"); raise _HPolicy("network disabled")
-
-    def _guard_gethostbyname_ex(host, *a, **k):
-        if _is_net_allowed(str(host)): return _orig_gethostbyname_ex(host, *a, **k)
-        _tr(f"blocked socket.gethostbyname_ex host={host}"); raise _HPolicy("network disabled")
-
-    def _guard_wrap_socket(self, sock, *a, **k):
-        _tr("blocked ssl.wrap_socket"); raise _HPolicy("network disabled")
-
-    def _guard_socketpair(*a, **k):
-        _tr("blocked socket.socketpair"); raise _HPolicy("network disabled")
-
-    def _guard_fromfd(*a, **k):
-        _tr("blocked socket.fromfd"); raise _HPolicy("network disabled")
-
-    def _guard_fromshare(*a, **k):
-        _tr("blocked socket.fromshare"); raise _HPolicy("network disabled")
-
-    socket.socket = GuardedSocket
-    if _orig_socket_type is not None:
-        socket.SocketType = GuardedSocket
-    socket.create_connection = _guard_create_connection
-    socket.getaddrinfo = _guard_getaddrinfo
-    socket.gethostbyname = _guard_gethostbyname
-    socket.gethostbyname_ex = _guard_gethostbyname_ex
-    ssl.SSLContext.wrap_socket = _guard_wrap_socket
-    if hasattr(socket, "socketpair"):
-        socket.socketpair = _guard_socketpair
-    if hasattr(socket, "fromfd"):
-        socket.fromfd = _guard_fromfd
-    if hasattr(socket, "fromshare"):
-        socket.fromshare = _guard_fromshare
-""")

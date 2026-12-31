@@ -12,14 +12,11 @@ a one-way door.
 
 When you pass `--seal` (CLI) or `sealed=True` (API):
 
-- The first call to `install_all()` activates a process-wide
-  `_SEALED` latch.
-- Subsequent calls to `uninstall_all()` are **no-ops**. Guards are
-  never removed.
-- `_HermeticBlocker.__exit__` still runs reference counting, but
-  the eventual uninstall step is suppressed.
-- Nested `hermetic_blocker` blocks may still **widen** the policy
-  (add more guards) — they cannot weaken it.
+- Leaving a `hermetic_blocker` block no longer removes its guards.
+- `hermetic.guards.uninstall_all()` does nothing.
+- Nested `hermetic_blocker` blocks may still **tighten** the policy, by
+  adding guards or by narrowing an allow-list or `fs_root`. What they
+  add is permanent too.
 
 ## What sealed mode does *not* do
 
@@ -33,6 +30,9 @@ When you pass `--seal` (CLI) or `sealed=True` (API):
   module).
 - It does not survive interpreter restart. A fresh process starts
   unsealed.
+
+The [audit hook](threat-model.md) under the monkey-patches still applies
+when a patch is undone by hand, but its state can be reached as well.
 
 In short, sealed mode raises the bar from "one line of code
 removes the guards" to "an attacker has to know the structure of

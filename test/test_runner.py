@@ -26,6 +26,7 @@ def test_config_to_flags(default_guard_config):
         "deny_imports": [],
         "trace": True,
         "sealed": True,
+        "lenient": False,
     }
 
 
@@ -41,8 +42,8 @@ def test_run_inprocess_passes_no_code_exec_to_import_guard(mocker):
     """CLI-style in-process runs must activate serialization import denial."""
     mocker.patch("hermetic.runner.resolve")
     mocker.patch("hermetic.runner.invoke_inprocess", return_value=0)
-    install_all = mocker.patch("hermetic.runner.install_all")
-    mocker.patch("hermetic.runner.uninstall_all")
+    install_all = mocker.patch("hermetic.blocker.install_all")
+    mocker.patch("hermetic.blocker.uninstall_all")
 
     cfg = GuardConfig(no_code_exec=True)
     assert run("mymodule", ["mymodule"], cfg) == 0

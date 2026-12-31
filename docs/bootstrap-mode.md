@@ -27,25 +27,32 @@ installed in the parent environment (or in a different `pipx` venv).
 
 ## How it works
 
-1. Hermetic writes a `sitecustomize.py` to a fresh temp directory.
-   The file contains an inlined, dependency-free copy of the
-   guard installation code.
-1. The selected guards are serialized as JSON into the environment
-   variable `HERMETIC_FLAGS_JSON`.
-1. The temp directory is prepended to `PYTHONPATH`.
+1. Hermetic creates a temporary directory holding a `sitecustomize.py`,
+   the selected policy as JSON, and a copy of its own guard modules under
+   the private name `_hermetic_bootstrap`.
+1. The directory is prepended to `PYTHONPATH`.
 1. The target executable is launched (POSIX: `os.execve` —
    replaces the current process; Windows: `subprocess.run` then
    propagate exit code).
-1. The target interpreter starts up, `sitecustomize.py` runs
-   automatically (Python's standard startup mechanism), reads
-   `HERMETIC_FLAGS_JSON`, installs the guards, then deletes the
-   env var so it doesn't leak to grandchild processes.
+1. The target interpreter starts and imports `sitecustomize.py`
+   automatically. It loads the guard modules, deletes the temporary
+   directory, restores the original `PYTHONPATH`, and installs the guards.
 1. The target's entry point runs as it normally would, now with
    guards active.
 
-The temp directory is **not** cleaned up. It's a few KB of text
-sitting in your system temp dir; the OS removes it on the next
-reboot.
+## Failing closed
+
+Python itself reports an error in `sitecustomize` and then runs the
+program anyway. Hermetic does not allow that:
+
+- If the guards cannot be installed, the target is stopped with exit
+  code `1` before any of its code runs.
+- `-I`, `-E`, and `-S` tell Python to ignore `PYTHONPATH` or skip
+  `sitecustomize`. Hermetic refuses to run a target with any of them,
+  on the command line or in a script's shebang.
+- On Windows, hermetic also checks after the run that the guards were
+  loaded, and reports an error if they were not. Python's embeddable
+  distribution, for example, ignores `PYTHONPATH`.
 
 ## Implications for the user
 
@@ -54,24 +61,19 @@ reboot.
 - `PolicyViolation` from the guards prints
   `hermetic: blocked action: ...` to stderr and exits with code `2`,
   via a custom `sys.excepthook` installed by the bootstrap.
-- `HERMETIC_FLAGS_JSON` is consumed and removed from the
-  environment by the bootstrap, so subprocesses launched by the
-  target (if `--no-subprocess` is not set) **do not inherit the
-  guards**. If you need cascading guards, set `--no-subprocess`
-  too.
+- If the target catches a violation and finishes anyway, the exit code is
+  still `2`. Pass `--lenient` to keep the target's own exit code.
+- Processes launched by the target (if `--no-subprocess` is not set)
+  **do not inherit the guards**. Set `--no-subprocess` if that matters.
+- Hermetic's `sitecustomize` takes the place of any that the target
+  environment has of its own.
 
-## Why two implementations?
+## One implementation
 
-The in-process guards (under `hermetic/guards/`) and the bootstrap
-sitecustomize (in `hermetic/bootstrap.py`) are **two implementations
-of the same policy**. The bootstrap version is intentionally
-self-contained: it doesn't import `hermetic`, because `hermetic`
-might not be installed in the target interpreter. It is generated
-from the in-process guard code via `scripts/build_bootstrap.py`,
-and a header in `bootstrap.py` warns against editing it by hand.
-
-If you change a guard's behavior, change both copies — or
-regenerate the bootstrap from the guard sources.
+The files copied into the target are the same ones that guard in-process
+runs, so there is nothing to regenerate or keep in step. A target that uses
+hermetic itself imports its own copy, and cannot remove the outer guards
+through it.
 
 ## Platform differences
 
@@ -102,26 +104,18 @@ bootstrap in stderr just as you would in-process:
 hermetic --no-network --trace -- some-pipx-tool --foo
 ```
 
-To see whether bootstrap mode was actually used, you can poke at
-`PYTHONPATH` from inside the target. A path entry like
-`/tmp/hermetic_site_XXXXXX` indicates bootstrap.
-
 If something looks wrong:
 
 1. Check that the target's interpreter has read access to the
    temp directory.
 1. Check that the target isn't overriding `PYTHONPATH` itself.
-1. Make sure the target uses an entry-point `sitecustomize` —
-   some unusual Python distributions disable site customization.
+1. Check that the target's Python distribution does not disable
+   `sitecustomize`.
 
 ## Limitations
 
-- The bootstrap inlines a snapshot of the guards. Newly added
-  guards don't appear in bootstrap mode until
-  `scripts/build_bootstrap.py` is re-run.
-- Children of the bootstrapped process do **not** inherit guards
-  unless they happen to share the `sitecustomize` directory on
-  their `PYTHONPATH` (which they don't, by default — the env var
-  is consumed and removed). Combine with `--no-subprocess` to
-  prevent guarded targets from spawning unguarded children.
-- The temp directory is left on disk.
+- Children of the bootstrapped process do **not** inherit guards. Combine
+  with `--no-subprocess` to prevent guarded targets from spawning
+  unguarded children.
+- `.pth` files in the target's environment run before `sitecustomize`, and
+  so before the guards.

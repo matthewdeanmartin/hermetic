@@ -17,8 +17,7 @@ who deploy hermetic in front of an AI agent.
 
 - **You are responsible for the patch.** Review the diff before
   you push. If the model wrote a guard, run the test suite —
-  including `test/test_security/` — and read the bootstrap
-  output by eye. Do not paste model output untouched.
+  including `test/test_security/` — and read it. Do not paste model output untouched.
 - **Cite where helpful.** If a non-obvious design choice came
   from a model, mention it in the PR description so the reviewer
   can probe the reasoning. (You don't need to disclose every
@@ -32,10 +31,9 @@ who deploy hermetic in front of an AI agent.
   `socket.someplausiblemethod` or `ctypes.SafeLoad` or similar.
   If a guard targets a name you can't find in the CPython
   source, it isn't a guard.
-- **Run the bootstrap.** Changes to `hermetic/guards/*.py` must
-  be reflected in `hermetic/bootstrap.py` (regenerated via
-  `scripts/build_bootstrap.py`). Models often forget this; the
-  test suite will catch it but only if you run it.
+- **Keep the guard modules portable.** Bootstrap mode copies them into
+  other interpreters, so they may use only relative imports and the
+  standard library.
 
 ## If you use hermetic to constrain an AI agent
 

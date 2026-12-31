@@ -4,37 +4,37 @@ from __future__ import annotations
 
 import ast
 import builtins
+import collections
+import dataclasses
 import runpy
 import sys
-from textwrap import dedent
 from typing import Any
 
-from hermetic.errors import PolicyViolation
+from . import audit
+from ._common import is_import_frame, violation
 
 _installed = False
 _originals: dict[str, Any] = {}
 
 
-def _caller_name(depth: int = 1) -> str:
-    """Return the module name for a caller further up the stack."""
-    try:
-        frame = sys._getframe(depth + 1)  # pylint: disable=protected-access
-    except ValueError:
-        return ""
-    return str(frame.f_globals.get("__name__", ""))
+def _caller(depth: int = 1) -> Any:
+    """Return the frame of a caller further up the stack."""
+    return sys._getframe(depth + 1)  # pylint: disable=protected-access
 
 
-def _compile_is_internal(flags: int) -> bool:
-    """Allow compile calls that come from import machinery internals."""
-    if flags & getattr(ast, "PyCF_ONLY_AST", 0):
-        return True
-    caller = _caller_name(2)
-    return caller.startswith("importlib.")
+def _is_hermetic_runner(frame: Any) -> bool:
+    """Recognise hermetic's own launcher, which runs targets through runpy."""
+    resolver = sys.modules.get("hermetic.resolver")
+    return resolver is not None and frame.f_globals is vars(resolver)
 
 
-def _runtime_exec_is_internal() -> bool:
-    """Detect exec usage triggered by importlib internals."""
-    return _caller_name(2).startswith("importlib.")
+def _is_stdlib_generator(frame: Any) -> bool:
+    """Recognise `namedtuple` and `@dataclass`, which generate their methods.
+
+    Both accept only identifiers from the caller, and blocking them would stop
+    most modules from being imported at all.
+    """
+    return frame.f_globals is vars(collections) or frame.f_globals is vars(dataclasses)
 
 
 def install(*, trace: bool = False) -> None:
@@ -55,19 +55,27 @@ def install(*, trace: bool = False) -> None:
         if trace:
             print(f"[hermetic] {msg}", file=sys.stderr, flush=True)
 
-    def _deny_eval(*a: Any, **k: Any) -> None:  # pylint: disable=unused-argument
+    def _guard_eval(*a: Any, **k: Any) -> Any:
         """Reject direct calls to `eval`."""
+        if _is_stdlib_generator(_caller()):
+            return _originals["eval"](*a, **k)
         _trace("blocked eval")
-        raise PolicyViolation(
+        raise violation(
             "dynamic code execution disabled: eval", guard="code_exec", target="eval"
         )
 
     def _guard_exec(*a: Any, **k: Any) -> Any:
         """Allow importlib exec calls and reject other runtime exec usage."""
-        if _runtime_exec_is_internal():
+        frame = _caller()
+        # runpy itself runs `python -m`; its public functions are guarded below.
+        if (
+            is_import_frame(frame)
+            or _is_stdlib_generator(frame)
+            or frame.f_globals is vars(runpy)
+        ):
             return _originals["exec"](*a, **k)
         _trace("blocked exec")
-        raise PolicyViolation(
+        raise violation(
             "dynamic code execution disabled: exec", guard="code_exec", target="exec"
         )
 
@@ -81,7 +89,7 @@ def install(*, trace: bool = False) -> None:
         **kwargs: Any,
     ) -> Any:
         """Allow importlib compilation paths and reject other compile calls."""
-        if _compile_is_internal(flags):
+        if flags & ast.PyCF_ONLY_AST or is_import_frame(_caller()):
             return _originals["compile"](
                 source,
                 filename,
@@ -92,7 +100,7 @@ def install(*, trace: bool = False) -> None:
                 **kwargs,
             )
         _trace("blocked compile")
-        raise PolicyViolation(
+        raise violation(
             "dynamic code execution disabled: compile",
             guard="code_exec",
             target="compile",
@@ -100,11 +108,10 @@ def install(*, trace: bool = False) -> None:
 
     def _guard_run_module(*a: Any, **k: Any) -> Any:
         """Allow hermetic's own module execution helper and block others."""
-        caller = _caller_name()
-        if caller.startswith("hermetic."):
+        if _is_hermetic_runner(_caller()):
             return _originals["runpy.run_module"](*a, **k)
         _trace("blocked runpy.run_module")
-        raise PolicyViolation(
+        raise violation(
             "dynamic code execution disabled: run_module",
             guard="code_exec",
             target="run_module",
@@ -112,21 +119,32 @@ def install(*, trace: bool = False) -> None:
 
     def _guard_run_path(*a: Any, **k: Any) -> Any:
         """Allow hermetic's own path execution helper and block others."""
-        caller = _caller_name()
-        if caller.startswith("hermetic."):
+        if _is_hermetic_runner(_caller()):
             return _originals["runpy.run_path"](*a, **k)
         _trace("blocked runpy.run_path")
-        raise PolicyViolation(
+        raise violation(
             "dynamic code execution disabled: run_path",
             guard="code_exec",
             target="run_path",
         )
 
-    builtins.eval = _deny_eval
+    builtins.eval = _guard_eval
     builtins.exec = _guard_exec
     builtins.compile = _guard_compile  # type: ignore[assignment]
     runpy.run_module = _guard_run_module
     runpy.run_path = _guard_run_path
+
+    def _on_unpickle(args: tuple[Any, ...]) -> None:
+        """Reject unpickling that names a callable, whoever imported pickle."""
+        name = ".".join(str(part) for part in args)
+        _trace(f"blocked pickle name={name}")
+        raise violation(
+            f"dynamic code execution disabled: pickle({name})",
+            guard="code_exec",
+            target=name,
+        )
+
+    audit.register("code_exec", {"pickle.find_class": _on_unpickle})
 
 
 def uninstall() -> None:
@@ -134,6 +152,7 @@ def uninstall() -> None:
     global _installed
     if not _installed:
         return
+    audit.unregister("code_exec")
     builtins.eval = _originals["eval"]
     builtins.exec = _originals["exec"]
     builtins.compile = _originals["compile"]
@@ -141,64 +160,3 @@ def uninstall() -> None:
     runpy.run_path = _originals["runpy.run_path"]
     _originals.clear()
     _installed = False
-
-
-BOOTSTRAP_CODE = dedent(r"""
-# --- dynamic code execution ---
-if cfg.get("no_code_exec"):
-    def _caller_name(depth=1):
-        try:
-            frame = sys._getframe(depth + 1)
-        except ValueError:
-            return ""
-        return str(frame.f_globals.get("__name__", ""))
-
-    def _compile_is_internal(flags):
-        if flags & getattr(__import__("ast"), "PyCF_ONLY_AST", 0):
-            return True
-        return _caller_name(2).startswith("importlib.")
-
-    def _runtime_exec_is_internal():
-        return _caller_name(2).startswith("importlib.")
-
-    _orig_eval = builtins.eval
-    _orig_exec = builtins.exec
-    _orig_compile = builtins.compile
-    import runpy as _runpy
-    _orig_run_module = _runpy.run_module
-    _orig_run_path = _runpy.run_path
-
-    def _deny_eval(*a, **k):
-        _tr("blocked eval")
-        raise _HPolicy("dynamic code execution disabled: eval")
-
-    def _guard_exec(*a, **k):
-        if _runtime_exec_is_internal():
-            return _orig_exec(*a, **k)
-        _tr("blocked exec")
-        raise _HPolicy("dynamic code execution disabled: exec")
-
-    def _guard_compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, **kwargs):
-        if _compile_is_internal(flags):
-            return _orig_compile(source, filename, mode, flags, dont_inherit, optimize, **kwargs)
-        _tr("blocked compile")
-        raise _HPolicy("dynamic code execution disabled: compile")
-
-    def _guard_run_module(*a, **k):
-        if _caller_name().startswith("hermetic."):
-            return _orig_run_module(*a, **k)
-        _tr("blocked runpy.run_module")
-        raise _HPolicy("dynamic code execution disabled: run_module")
-
-    def _guard_run_path(*a, **k):
-        if _caller_name().startswith("hermetic."):
-            return _orig_run_path(*a, **k)
-        _tr("blocked runpy.run_path")
-        raise _HPolicy("dynamic code execution disabled: run_path")
-
-    builtins.eval = _deny_eval
-    builtins.exec = _guard_exec
-    builtins.compile = _guard_compile
-    _runpy.run_module = _guard_run_module
-    _runpy.run_path = _guard_run_path
-""")

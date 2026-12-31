@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import os
+import pkgutil
 import site
 import sys
-from textwrap import dedent
-from typing import Any, SupportsIndex
+from typing import Any, NoReturn, SupportsIndex
 
-try:
-    from typing import Never
-except ImportError:
-    from typing import Never
-
-from hermetic.errors import PolicyViolation
+from . import audit
+from ._common import is_import_frame, violation
 
 _installed = False
 _originals: dict[str, Any] = {}
@@ -28,7 +24,7 @@ class _GuardedList(list[Any]):
         self._label = label
         self._trace_enabled = trace
 
-    def _deny(self) -> Never:
+    def _deny(self) -> NoReturn:
         """Raise a policy violation for list mutation."""
         if self._trace_enabled:
             print(
@@ -36,7 +32,7 @@ class _GuardedList(list[Any]):
                 file=sys.stderr,
                 flush=True,
             )
-        raise PolicyViolation(
+        raise violation(
             f"interpreter mutation disabled: {self._label}",
             guard="interpreter",
             target=self._label,
@@ -100,7 +96,11 @@ class _GuardedList(list[Any]):
 
 
 class _GuardedDict(dict[Any, Any]):
-    """Dict variant that rejects mutation attempts."""
+    """Dict variant that rejects mutation, except by the import system.
+
+    Python itself stores a finder here for each directory it imports from, so
+    blocking every write would block ordinary imports.
+    """
 
     def __init__(self, values: dict[Any, Any], label: str, trace: bool = False) -> None:
         """Wrap a dict-like interpreter surface with mutation denial."""
@@ -108,7 +108,13 @@ class _GuardedDict(dict[Any, Any]):
         self._label = label
         self._trace_enabled = trace
 
-    def _deny(self) -> Never:
+    @staticmethod
+    def _by_import_system() -> bool:
+        """Report whether the import system is calling the method above."""
+        frame = sys._getframe(2)  # pylint: disable=protected-access
+        return is_import_frame(frame) or frame.f_globals is vars(pkgutil)
+
+    def _deny(self) -> NoReturn:
         """Raise a policy violation for dict mutation."""
         if self._trace_enabled:
             print(
@@ -116,7 +122,7 @@ class _GuardedDict(dict[Any, Any]):
                 file=sys.stderr,
                 flush=True,
             )
-        raise PolicyViolation(
+        raise violation(
             f"interpreter mutation disabled: {self._label}",
             guard="interpreter",
             target=self._label,
@@ -124,10 +130,16 @@ class _GuardedDict(dict[Any, Any]):
 
     def __setitem__(self, key: Any, value: Any) -> None:
         """Block item assignment on the guarded mapping."""
+        if self._by_import_system():
+            super().__setitem__(key, value)
+            return
         self._deny()
 
     def __delitem__(self, key: Any) -> None:
         """Block item deletion on the guarded mapping."""
+        if self._by_import_system():
+            super().__delitem__(key)
+            return
         self._deny()
 
     def clear(self) -> None:
@@ -149,9 +161,11 @@ class _GuardedDict(dict[Any, Any]):
     def setdefault(
         self,
         key: Any,
-        default: Any = None,  # pylint: disable=unused-argument
+        default: Any = None,
     ) -> Any:
         """Block setdefault on the guarded mapping."""
+        if self._by_import_system():
+            return super().setdefault(key, default)
         self._deny()
 
     def update(
@@ -187,14 +201,14 @@ def install(*, trace: bool = False) -> None:
     def _deny_chdir(*a: Any, **k: Any) -> None:  # pylint: disable=unused-argument
         """Reject attempts to change the current working directory."""
         _trace("blocked os.chdir")
-        raise PolicyViolation(
+        raise violation(
             "interpreter mutation disabled: chdir", guard="interpreter", target="chdir"
         )
 
     def _deny_fchdir(*a: Any, **k: Any) -> None:  # pylint: disable=unused-argument
         """Reject attempts to change directories by file descriptor."""
         _trace("blocked os.fchdir")
-        raise PolicyViolation(
+        raise violation(
             "interpreter mutation disabled: fchdir",
             guard="interpreter",
             target="fchdir",
@@ -203,7 +217,7 @@ def install(*, trace: bool = False) -> None:
     def _deny_addsitedir(*a: Any, **k: Any) -> None:  # pylint: disable=unused-argument
         """Reject attempts to extend site-package search paths."""
         _trace("blocked site.addsitedir")
-        raise PolicyViolation(
+        raise violation(
             "interpreter mutation disabled: addsitedir",
             guard="interpreter",
             target="addsitedir",
@@ -220,12 +234,15 @@ def install(*, trace: bool = False) -> None:
         os.fchdir = _deny_fchdir
     site.addsitedir = _deny_addsitedir
 
+    audit.register("interpreter", {"os.chdir": lambda args: _deny_chdir()})
+
 
 def uninstall() -> None:
     """Restore the original interpreter mutation surfaces."""
     global _installed
     if not _installed:
         return
+    audit.unregister("interpreter")
     sys.path = _originals["sys.path"]
     sys.meta_path = _originals["sys.meta_path"]
     sys.path_hooks = _originals["sys.path_hooks"]
@@ -236,66 +253,3 @@ def uninstall() -> None:
     site.addsitedir = _originals["site.addsitedir"]
     _originals.clear()
     _installed = False
-
-
-BOOTSTRAP_CODE = dedent(r"""
-# --- interpreter mutation ---
-if cfg.get("no_interpreter_mutation"):
-    import site as _site
-
-    class _GuardedList(list):
-        def __init__(self, values, label):
-            super().__init__(values)
-            self._label = label
-        def _deny(self):
-            _tr(f"blocked {self._label} mutation")
-            raise _HPolicy(f"interpreter mutation disabled: {self._label}")
-        def append(self, item): self._deny()
-        def extend(self, values): self._deny()
-        def insert(self, index, item): self._deny()
-        def pop(self, index=-1): self._deny()
-        def remove(self, item): self._deny()
-        def clear(self): self._deny()
-        def sort(self, *args, **kwargs): self._deny()
-        def reverse(self): self._deny()
-        def __setitem__(self, key, value): self._deny()
-        def __delitem__(self, key): self._deny()
-        def __iadd__(self, other): self._deny()
-        def __imul__(self, other): self._deny()
-
-    class _GuardedDict(dict):
-        def __init__(self, values, label):
-            super().__init__(values)
-            self._label = label
-        def _deny(self):
-            _tr(f"blocked {self._label} mutation")
-            raise _HPolicy(f"interpreter mutation disabled: {self._label}")
-        def __setitem__(self, key, value): self._deny()
-        def __delitem__(self, key): self._deny()
-        def clear(self): self._deny()
-        def pop(self, key, default=None): self._deny()
-        def popitem(self): self._deny()
-        def setdefault(self, key, default=None): self._deny()
-        def update(self, *args, **kwargs): self._deny()
-
-    def _deny_chdir(*a, **k):
-        _tr("blocked os.chdir")
-        raise _HPolicy("interpreter mutation disabled: chdir")
-
-    def _deny_fchdir(*a, **k):
-        _tr("blocked os.fchdir")
-        raise _HPolicy("interpreter mutation disabled: fchdir")
-
-    def _deny_addsitedir(*a, **k):
-        _tr("blocked site.addsitedir")
-        raise _HPolicy("interpreter mutation disabled: addsitedir")
-
-    sys.path = _GuardedList(list(sys.path), "sys.path")
-    sys.meta_path = _GuardedList(list(sys.meta_path), "sys.meta_path")
-    sys.path_hooks = _GuardedList(list(sys.path_hooks), "sys.path_hooks")
-    sys.path_importer_cache = _GuardedDict(dict(sys.path_importer_cache), "sys.path_importer_cache")
-    os.chdir = _deny_chdir
-    if hasattr(os, "fchdir"):
-        os.fchdir = _deny_fchdir
-    _site.addsitedir = _deny_addsitedir
-""")

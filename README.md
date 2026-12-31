@@ -61,18 +61,31 @@ def check_system():
 check_system()
 ```
 
+### Pytest
+
+Installing hermetic adds a pytest plugin, inactive until configured:
+
+```toml
+[tool.pytest.ini_options]
+hermetic_block = ["network", "subprocess"]
+hermetic_allow_localhost = true
+```
+
+Or mark single tests with `@pytest.mark.hermetic(block_network=True)`. A test fails even if the code under test
+swallowed the violation. See [Testing Patterns](docs/testing.md).
+
 ## Where could this work?
 
 There are APIs you don't need but an application or 3rd party library you depend on needs. So you block them.
 
-The 3rd party library must be unaware of hermetic or monkeypatching. Import order is important, hermetic must run
-early enough to intercept all imports to the banned API. Then use of the banned API is blocked and the whole app stops.
+The 3rd party library must be unaware of hermetic or monkeypatching. An audit hook covers most APIs that were
+imported before hermetic, but it is still best to start hermetic early. Then use of the banned API is blocked and the whole app stops.
 
 In unit tests without an adversarial relationship, blocking network APIs helps catch unexpected network side effects.
 
 ## Is this defeatable?
 
-Yes, by many routes. Native code, import order tricks, undoing a monkey patch, bringing along a vendorized copy of APIs,
+Yes, by many routes. Native code, undoing a monkey patch, emptying the audit hook's state, bringing along a vendorized copy of APIs,
 and so on.
 
 This is "envelope instead of postcard" level security. This is "lock your door with standard key that can be picked with
@@ -114,6 +127,7 @@ Use the `hermetic` command to run any Python console script, separating its argu
 - `--block-native`: Block imports of native C extensions.
 - `--profile <name>`: Apply a pre-configured profile (e.g., `block-all`).
 - `--trace`: Print a message to stderr when an action is blocked.
+- `--lenient`: Keep the target's exit status if it caught a blocked action itself. Otherwise hermetic exits with 2.
 
 #### CLI Examples:
 

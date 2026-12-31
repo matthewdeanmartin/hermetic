@@ -14,7 +14,8 @@ from typing import Any
 
 from hermetic.util import which
 
-SHEBANG_RE = re.compile(r"^#!\s*(\S+)(?:\s+.*)?$")
+SHEBANG_RE = re.compile(r"^#!\s*(\S+)\s*(.*?)\s*$")
+PYTHON_RE = re.compile(r"^(python[\d.]*t?|pythonw|py)(\.exe)?$", re.IGNORECASE)
 
 
 @dataclass
@@ -46,21 +47,48 @@ def _console_entry(name: str) -> tuple[str, str] | None:
     return None
 
 
-def _script_shebang(exe: str) -> str | None:
-    """Read the interpreter path declared in a script shebang."""
+def _parse_shebang(exe: str) -> tuple[str, list[str]] | None:
+    """Read the interpreter and its arguments from a script's shebang."""
     try:
         with open(exe, "rb") as f:
             first = f.readline().decode(errors="ignore")
-        m = SHEBANG_RE.match(first)
-        return m.group(1) if m else None
-    except Exception:
+    except OSError:
         return None
+    m = SHEBANG_RE.match(first)
+    if not m:
+        return None
+    interpreter, args = m.group(1), m.group(2).split()
+    if os.path.basename(interpreter) == "env":
+        # `#!/usr/bin/env [-S] [NAME=value] python3 [args]`
+        while args and (args[0].startswith("-") or "=" in args[0]):
+            args.pop(0)
+        if args:
+            name = args.pop(0)
+            interpreter = which(name) or name
+    return interpreter, args
+
+
+def _script_shebang(exe: str) -> str | None:
+    """Return the interpreter that a script's shebang selects."""
+    parsed = _parse_shebang(exe)
+    return parsed[0] if parsed else None
+
+
+def shebang_args(exe: str) -> list[str]:
+    """Return the interpreter arguments in a script's shebang."""
+    parsed = _parse_shebang(exe)
+    return parsed[1] if parsed else []
+
+
+def is_python(path: str) -> bool:
+    """Check whether an executable is a Python interpreter or launcher."""
+    return bool(PYTHON_RE.match(os.path.basename(path)))
 
 
 def resolve(target: str) -> TargetSpec:
     """Choose the execution strategy for a target string."""
-    # module:attr shortcut
-    if ":" in target:
+    # module:attr shortcut, but not a Windows path such as C:\\Python\\python.exe
+    if ":" in target and not re.search(r"[\\/]", target):
         m, a = target.split(":", 1)
         return TargetSpec(module=m, attr=a, mode="inprocess")
 
@@ -86,16 +114,7 @@ def resolve(target: str) -> TargetSpec:
     exe = which(target)
     if exe:
         sheb = _script_shebang(exe)
-        name = os.path.basename(exe).lower()
-        looks_like_python = name in {
-            "python",
-            "python.exe",
-            "python3",
-            "python3.exe",
-            "py",
-            "py.exe",
-        }
-        if looks_like_python or (sheb and "python" in os.path.basename(sheb).lower()):
+        if is_python(exe) or (sheb and "python" in os.path.basename(sheb).lower()):
             # We can bootstrap by injecting sitecustomize.
             return TargetSpec(
                 module="",

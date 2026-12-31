@@ -9,8 +9,9 @@ hermetic --profile net-hermetic -- my_app
 
 Profiles **compose by union**. Passing `--profile A --profile B`
 enables every flag set in either. Combining a profile with explicit
-flags is allowed — explicit flags can only add to a profile, never
-remove from it.
+flags is allowed — explicit flags add to a profile. That includes allow-lists:
+`--profile net-hermetic --allow-domain example.com` permits both localhost
+and `example.com`.
 
 ## Built-in profiles
 

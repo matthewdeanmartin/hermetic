@@ -140,6 +140,6 @@ Hermetic doesn't trace successful imports. Use
 ### "Bootstrap mode and trace together."
 
 `--trace` works in bootstrap mode the same way: the bootstrap
-sitecustomize honors the `trace` flag from `HERMETIC_FLAGS_JSON`
+sitecustomize honors the `trace` flag
 and writes the same `[hermetic] ...` lines to the target
 interpreter's stderr.

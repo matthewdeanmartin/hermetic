@@ -11,10 +11,10 @@ import importlib.util
 import sys
 import zipimport
 from collections.abc import Iterable
-from textwrap import dedent
 from typing import Any
 
-from hermetic.errors import PolicyViolation
+from . import audit
+from ._common import violation
 
 _installed = False
 _originals: dict[str, Any] = {}
@@ -62,13 +62,17 @@ _CTYPES_ATTRS = ("CDLL", "PyDLL", "WinDLL", "OleDLL", "LibraryLoader")
 _CTYPES_LOADER_ATTRS = ("cdll", "pydll", "windll", "oledll")
 _CTYPES_UTIL_ATTRS = ("find_library", "find_msvcrt")
 _CFFI_ATTRS = ("FFI", "dlopen", "verify")
+_CTYPES_EVENTS = (
+    "ctypes.dlopen",
+    "ctypes.dlsym",
+    "ctypes.dlsym/handle",
+    "ctypes.call_function",
+)
 
 
 def _deny_use(name: str) -> Any:
     """Raise a policy violation for direct native interface use."""
-    raise PolicyViolation(
-        f"native interface blocked: {name}", guard="imports", target=name
-    )
+    raise violation(f"native interface blocked: {name}", guard="imports", target=name)
 
 
 class _NativeExtensionFinder:
@@ -84,7 +88,7 @@ class _NativeExtensionFinder:
         spec = mach.PathFinder.find_spec(fullname, path, target)
         if spec and isinstance(spec.loader, self._ext_loader_type):
             self._trace(f"blocked native import spec={fullname}")
-            raise PolicyViolation(
+            raise violation(
                 f"native import blocked: {fullname}", guard="imports", target=fullname
             )
         return spec
@@ -232,7 +236,7 @@ def install(
                 for denied_name in deny_names
             ):
                 _trace(f"blocked import name={candidate}")
-                raise PolicyViolation(
+                raise violation(
                     f"import blocked: {candidate}",
                     guard="imports",
                     target=candidate,
@@ -250,7 +254,7 @@ def install(
         spec = _originals["PathFinder.find_spec_bound"](fullname, path, target)
         if block_native and spec and isinstance(spec.loader, _originals["ExtLoader"]):
             _trace(f"blocked native import spec={fullname}")
-            raise PolicyViolation(
+            raise violation(
                 f"native import blocked: {fullname}",
                 guard="imports",
                 target=fullname,
@@ -285,7 +289,7 @@ def install(
             def create_module(self, spec: Any) -> Any:
                 """Reject native module creation during import loading."""
                 _trace(f"blocked native import spec={spec.name}")
-                raise PolicyViolation(
+                raise violation(
                     f"native import blocked: {spec.name}",
                     guard="imports",
                     target=spec.name,
@@ -295,7 +299,7 @@ def install(
                 """Reject native module execution through a direct loader."""
                 name = _loader_module_name(self, module)
                 _trace(f"blocked native import spec={name}")
-                raise PolicyViolation(
+                raise violation(
                     f"native import blocked: {name}",
                     guard="imports",
                     target=name,
@@ -309,7 +313,7 @@ def install(
                 or getattr(spec_or_module, "__name__", "")
             )
             _trace(f"blocked native import spec={name}")
-            raise PolicyViolation(
+            raise violation(
                 f"native import blocked: {name}",
                 guard="imports",
                 target=name,
@@ -350,12 +354,29 @@ def install(
         _patch_loaded_native_modules()
         _invalidate_finder_caches()
 
+    def _on_import(args: tuple[Any, ...]) -> None:
+        """Check imports that bypass the Python-level entry points."""
+        name, filename = str(args[0]), args[1]
+        _check_names((name,))
+        # Only a native extension is imported together with its filename.
+        if block_native and filename:
+            _trace(f"blocked native import spec={name}")
+            raise violation(
+                f"native import blocked: {name}", guard="imports", target=name
+            )
+
+    handlers: dict[str, audit.Handler] = {"import": _on_import}
+    if block_native:
+        handlers.update(dict.fromkeys(_CTYPES_EVENTS, lambda args: _deny_use("ctypes")))
+    audit.register("imports", handlers)
+
 
 def uninstall() -> None:
     """Restore the original import machinery and patched attributes."""
     global _installed
     if not _installed:
         return
+    audit.unregister("imports")
     mach.PathFinder.find_spec = _originals.pop("PathFinder.find_spec")  # type: ignore[method-assign]
     mach.SourceFileLoader.exec_module = _originals.pop("SourceFileLoader.exec_module")  # type: ignore[method-assign]
     mach.SourcelessFileLoader.exec_module = _originals.pop(  # type: ignore[method-assign]
@@ -390,131 +411,3 @@ def uninstall() -> None:
             _originals.pop(key, None)
     _invalidate_finder_caches()
     _installed = False
-
-
-# --- Code for bootstrap.py generation ---
-BOOTSTRAP_CODE = dedent(r"""
-# --- strict imports ---
-if cfg.get("block_native") or cfg.get("deny_imports") or cfg.get("no_code_exec"):
-    _origExt = mach.ExtensionFileLoader
-    _origImp = builtins.__import__
-    _origImportModule = importlib.import_module
-    _origMetaPath = sys.meta_path
-    _origPathFindSpec = mach.PathFinder.find_spec
-    _origSourceExec = mach.SourceFileLoader.exec_module
-    _origSourcelessExec = mach.SourcelessFileLoader.exec_module
-    _origZipExec = zipimport.zipimporter.exec_module
-    _origExtCreate = _origExt.create_module
-    _origExtExec = _origExt.exec_module
-    _origCreateDynamic = _imp.create_dynamic
-    _origExecDynamic = _imp.exec_dynamic
-    _BLOCK_NATIVE = bool(cfg.get("block_native"))
-    _BLOCK_SUBPROC_LIBS = bool(cfg.get("no_subprocess"))
-    _BLOCK_PICKLE = bool(cfg.get("no_code_exec"))
-    _DENY = set([n.strip() for n in cfg.get("deny_imports", []) if n and n.strip()])
-    if _BLOCK_NATIVE:
-        _DENY |= {"ctypes","_ctypes","cffi","_cffi_backend"}
-    if _BLOCK_NATIVE and _BLOCK_SUBPROC_LIBS:
-        _DENY |= {"sh","pexpect","plumbum","sarge","delegator"}
-    if _BLOCK_PICKLE:
-        _DENY |= {"pickle","_pickle","cPickle","marshal","shelve","dill","cloudpickle","jsonpickle"}
-    def _deny_native_use(name): raise _HPolicy(f"native interface blocked: {name}")
-    def _match_import(name, denied):
-        root = name.split(".", 1)[0]
-        return name == denied or name.startswith(denied + ".") or root == denied
-    def _absolute_import_names(name, globals_dict=None, fromlist=(), level=0):
-        package = ""
-        if globals_dict:
-            package = str(globals_dict.get("__package__") or globals_dict.get("__name__") or "")
-        if level:
-            try: absolute = importlib.util.resolve_name("." * level + name, package)
-            except (ImportError, ValueError): absolute = name
-        else:
-            absolute = name
-        names = {absolute} if absolute else set()
-        if absolute and fromlist:
-            for item in fromlist:
-                if isinstance(item, str) and item and item != "*":
-                    names.add(absolute + "." + item)
-        return names
-    def _check_names(names):
-        for candidate in names:
-            if any(_match_import(candidate, denied) for denied in _DENY):
-                _tr(f"blocked import name={candidate}")
-                raise _HPolicy(f"import blocked: {candidate}")
-    def _loader_name(loader, module=None):
-        spec = getattr(module, "__spec__", None)
-        return str(getattr(spec, "name", "") or getattr(module, "__name__", "") or getattr(loader, "name", ""))
-    def _patch_attrs(mod_name, attrs):
-        m = sys.modules.get(mod_name)
-        if m is None: return
-        for a in attrs:
-            if hasattr(m, a):
-                try: setattr(m, a, lambda *_a, _n=f"{mod_name}.{a}", **_k: _deny_native_use(_n))
-                except (AttributeError, TypeError): pass
-    def _patch_loaded_native_modules():
-        _patch_attrs("ctypes", ("CDLL","PyDLL","WinDLL","OleDLL","LibraryLoader","cdll","pydll","windll","oledll"))
-        _patch_attrs("ctypes.util", ("find_library","find_msvcrt"))
-        _patch_attrs("cffi", ("FFI","dlopen","verify"))
-    class _NativeExtensionFinder:
-        def __init__(self, ext_loader_type):
-            self._ext_loader_type = ext_loader_type
-        def find_spec(self, fullname, path=None, target=None):
-            _check_names((fullname,))
-            spec = _origPathFindSpec(fullname, path, target)
-            if spec and isinstance(spec.loader, self._ext_loader_type):
-                _tr(f"blocked native import spec={fullname}")
-                raise _HPolicy(f"native import blocked: {fullname}")
-            return spec
-    class GuardedExtLoader(_origExt):
-        def create_module(self, spec): _tr(f"blocked native import spec={spec.name}"); raise _HPolicy("native import blocked")
-        def exec_module(self, module):
-            name = _loader_name(self, module)
-            _tr(f"blocked native import spec={name}")
-            raise _HPolicy(f"native import blocked: {name}")
-    def _guard_path_find_spec(cls, fullname, path=None, target=None):
-        _check_names((fullname,))
-        spec = _origPathFindSpec(fullname, path, target)
-        if _BLOCK_NATIVE and spec and isinstance(spec.loader, _origExt):
-            _tr(f"blocked native import spec={fullname}")
-            raise _HPolicy(f"native import blocked: {fullname}")
-        return spec
-    def _guard_source_exec(loader, module):
-        _check_names((_loader_name(loader, module),))
-        return _origSourceExec(loader, module)
-    def _guard_sourceless_exec(loader, module):
-        _check_names((_loader_name(loader, module),))
-        return _origSourcelessExec(loader, module)
-    def _guard_zip_exec(loader, module):
-        _check_names((_loader_name(loader, module),))
-        return _origZipExec(loader, module)
-    def _deny_dynamic(spec_or_module, *args, **kwargs):
-        name = str(getattr(spec_or_module, "name", "") or getattr(spec_or_module, "__name__", ""))
-        _tr(f"blocked native import spec={name}")
-        raise _HPolicy(f"native import blocked: {name}")
-    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-        _check_names(_absolute_import_names(name, globals, fromlist, level))
-        return _origImp(name, globals, locals, fromlist, level)
-    def guarded_import_module(name, package=None):
-        absolute = importlib.util.resolve_name(name, package) if name.startswith(".") else name
-        _check_names((absolute,))
-        return _origImportModule(name, package)
-    mach.PathFinder.find_spec = classmethod(_guard_path_find_spec)
-    mach.SourceFileLoader.exec_module = _guard_source_exec
-    mach.SourcelessFileLoader.exec_module = _guard_sourceless_exec
-    zipimport.zipimporter.exec_module = _guard_zip_exec
-    if _BLOCK_NATIVE:
-        sys.meta_path = [_NativeExtensionFinder(_origExt)] + list(_origMetaPath)
-        mach.ExtensionFileLoader = GuardedExtLoader
-        _origExt.create_module = GuardedExtLoader.create_module
-        _origExt.exec_module = GuardedExtLoader.exec_module
-        _imp.create_dynamic = _deny_dynamic
-        _imp.exec_dynamic = _deny_dynamic
-    builtins.__import__ = guarded_import
-    importlib.import_module = guarded_import_module
-    if _BLOCK_NATIVE:
-        _patch_loaded_native_modules()
-        try:
-            import importlib as _il; _il.invalidate_caches()
-        except Exception: pass
-""")
