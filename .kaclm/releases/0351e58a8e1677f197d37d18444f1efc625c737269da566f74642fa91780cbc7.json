@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "tag": "v1.1.0",
+  "version": "1.1.0",
+  "base_sha": "4f91526976eeb81fbbe39c91b680cacad7153ea3",
+  "component": "default",
+  "repository": "matthewdeanmartin/hermetic",
+  "release_id": null,
+  "tag_sha": "",
+  "changelog": "CHANGELOG.md",
+  "version_files": [
+    "pyproject.toml",
+    "hermetic/__about__.py",
+    "hermetic_seal/__about__.py",
+    "uv.lock"
+  ]
+}
